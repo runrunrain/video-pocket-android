@@ -6,6 +6,10 @@ import java.net.URI;
 public final class BrowserActionsTest {
     private static int checks;
     public static void main(String[] args) {
+        if (args.length == 1 && "--emit-offline-script".equals(args[0])) {
+            System.out.print(OfflinePageProtocol.script("https://example.org","https://example.org/api/offline/42","qa-ticket"));
+            return;
+        }
         if (args.length == 1 && "--emit-script".equals(args[0])) {
             System.out.print(BrowserActionPolicy.inspectScript(0.25f, 0.5f));
             return;

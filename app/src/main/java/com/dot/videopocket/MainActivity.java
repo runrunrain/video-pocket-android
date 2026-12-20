@@ -41,6 +41,7 @@ public final class MainActivity extends Activity {
     private String currentAddress="", failedAddress="";
     private AppUpdater updater;
     private BrowserActions browserActions;
+    private final OfflineAuthorization offlineAuthorization=new OfflineAuthorization(ui);
     private SharedPreferences historyPrefs;
     private BrowserHistory browserHistory;
     private final HistoryNavigation historyNavigation=new HistoryNavigation();
@@ -70,8 +71,8 @@ public final class MainActivity extends Activity {
     private VideoCatalog catalog;
     private String screen="";
     private boolean savingSample;
-    private AtomicBoolean hlsJob;
-    private final AtomicInteger hlsProgress=new AtomicInteger();
+    private AtomicBoolean localSaveJob;
+    private final AtomicInteger localSaveProgress=new AtomicInteger();
     private View customVideo;
     private WebChromeClient.CustomViewCallback customCallback;
     private final Runnable refresh=new Runnable() {
@@ -412,7 +413,9 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("SetJavaScriptEnabled") private void makeWeb(){
         web=new WebView(this);web.setBackgroundColor(BG);
-        browserActions.install(web,this::proposeDownload);
+        browserActions.install(web,(url,mime,grant)->{
+            if(grant)proposeAuthorized(url);else proposeDownload(url,mime);
+        });
         WebSettings ws=web.getSettings();
         ws.setJavaScriptEnabled(true);ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(false);ws.setAllowContentAccess(false);
@@ -460,6 +463,8 @@ public final class MainActivity extends Activity {
             }
             @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){
                 if(w!=web)return;
+                offlineAuthorization.cancel();
+                cancelPendingAuthorization();
                 historyNavigation.started(url,scope);
                 URI u=Policy.https(url);
                 if(u==null||!Policy.within(u.getHost(),scope)){
@@ -500,6 +505,7 @@ public final class MainActivity extends Activity {
             }
             @Override public boolean onRenderProcessGone(WebView w,RenderProcessGoneDetail detail){
                 if(web==w){
+                    offlineAuthorization.cancel();cancelPendingAuthorization();
                     historyNavigation.leaving();
                     browserActions.detach(w);detach(w);w.destroy();web=null;loading=false;
                     failedLoad=scope!=null;failedAddress=currentAddress;
@@ -549,15 +555,71 @@ public final class MainActivity extends Activity {
         chooseCategory("保存授权视频","文件来源："+u.getHost()+"\n清晰度由源文件决定。只保存你有权下载的视频。",
             currentSaveCategory(),"保存",category->enqueue(u,mime,category));
     }
+    private boolean requestingAuthorization;
+    private void cancelPendingAuthorization(){
+        if(!requestingAuthorization)return;
+        requestingAuthorization=false;
+        if(localSaveJob!=null)finishLocalSave(localSaveJob);
+    }
+    private void proposeAuthorized(URI endpoint){
+        WebView view=web;
+        String page=view==null?null:view.getUrl();
+        if(failedLoad||AuthorizedFile.sameOrigin(page,endpoint.toString())==null)return;
+        if(localSaveJob!=null){toast("已有本地保存任务正在进行");return;}
+        chooseCategory("保存站点授权视频","使用你在此网站的登录状态申请离线权限；文件保存在本机。",
+            currentSaveCategory(),"开始保存",category->{
+                if(localSaveJob!=null||view!=web||!"browser".equals(screen)||!Objects.equals(page,view.getUrl())){
+                    toast("当前页面已变更或已有保存任务");return;
+                }
+                AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(-2);
+                requestingAuthorization=true;
+                toast("正在请求网站离线授权");
+                offlineAuthorization.request(view,page,endpoint,grant->{
+                    requestingAuthorization=false;
+                    if(localSaveJob==job&&!job.get())saveAuthorized(grant,category,job);
+                },error->{
+                    requestingAuthorization=false;
+                    if(finishLocalSave(job)&&!job.get())toast(error);
+                });
+            });
+    }
+    private void saveAuthorized(AuthorizedFile.Grant grant,String category,AtomicBoolean job){
+        localSaveProgress.set(0);
+        File dir=getFilesDir(),cacheDir=getCacheDir();
+        worker.execute(()->{
+            File partial=null,output=null;
+            boolean saved=false;
+            try{
+                partial=File.createTempFile("site-offline-", ".part",cacheDir);
+                AuthorizedFile.download(grant,partial,job::get,localSaveProgress::set);
+                validateClearVideo(partial,job);
+                if(!job.get()){
+                    String suffix="video/webm".equals(grant.mime)?".webm":".mp4";
+                    output=new File(dir,"offline-"+UUID.randomUUID()+suffix);
+                    if(!partial.renameTo(output))throw new IOException("Move");
+                    String key="hls:"+output.getName();
+                    catalog.move(key,category);
+                    if(grant.title!=null&&!grant.title.isEmpty())catalog.renameVideo(key,grant.title);
+                    saved=true;
+                }
+            }catch(IOException|RuntimeException ignored){}
+            finally{
+                if(partial!=null&&partial.exists())partial.delete();
+                if(!saved&&output!=null&&output.exists())output.delete();
+            }
+            final boolean ok=saved;
+            ui.post(()->{if(finishLocalSave(job))toast(ok?"站点授权视频已保存":job.get()?"已取消保存":"保存失败，可能是授权过期、网络错误或媒体格式不支持");});
+        });
+    }
     private void offerHls(URI manifest){
-        if(hlsJob!=null){toast("已有缓存任务正在进行");return;}
+        if(localSaveJob!=null){toast("已有缓存任务正在进行");return;}
         new AlertDialog.Builder(this).setTitle("离线缓存网页视频")
             .setMessage("来源："+manifest.getHost()+"\n只缓存你有权保存的无加密点播。不使用网页登录信息。")
             .setNegativeButton("取消",null).setPositiveButton("查看可用清晰度",(d,w)->inspectHls(manifest)).show();
     }
     private void inspectHls(URI manifest){
-        if(hlsJob!=null)return;
-        AtomicBoolean job=new AtomicBoolean();hlsJob=job;hlsProgress.set(-1);
+        if(localSaveJob!=null)return;
+        AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(-1);
         toast("正在读取视频清单");if("offline".equals(screen))showOffline();
         worker.execute(()->{
             try{
@@ -565,7 +627,7 @@ public final class MainActivity extends Activity {
                 List<ClearHls.Variant> variants=ClearHls.variants(manifest,text);
                 ClearHls.Plan direct=variants.isEmpty()?ClearHls.media(manifest,text):null;
                 ui.post(()->{
-                    if(!finishHls(job)||job.get())return;
+                    if(!finishLocalSave(job)||job.get())return;
                     if(direct!=null){chooseHlsCategory(manifest,direct,"源清晰度");return;}
                     String[] labels=new String[variants.size()];
                     for(int i=0;i<labels.length;i++)labels[i]=variants.get(i).label;
@@ -574,7 +636,7 @@ public final class MainActivity extends Activity {
                         .setNegativeButton("取消",null).show();
                 });
             }catch(IOException|RuntimeException ignored){
-                ui.post(()->{if(finishHls(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
+                ui.post(()->{if(finishLocalSave(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
             }
         });
     }
@@ -583,8 +645,8 @@ public final class MainActivity extends Activity {
             currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category));
     }
     private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category){
-        if(hlsJob!=null){toast("已有缓存任务正在进行");return;}
-        AtomicBoolean job=new AtomicBoolean();hlsJob=job;hlsProgress.set(0);
+        if(localSaveJob!=null){toast("已有缓存任务正在进行");return;}
+        AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(0);
         toast("正在缓存，可在片库查看");if("offline".equals(screen))showOffline();
         File dir=getFilesDir(), cacheDir=getCacheDir();
         worker.execute(()->{
@@ -593,7 +655,7 @@ public final class MainActivity extends Activity {
             try{
                 ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,job::get));
                 temp=File.createTempFile("hls-cache-", ".part",cacheDir);
-                HlsCache.download(chosen,temp,job::get,hlsProgress::set);
+                HlsCache.download(chosen,temp,job::get,localSaveProgress::set);
                 validateClearVideo(temp,job);
                 if(!job.get()){
                     output=new File(dir,"hls-"+UUID.randomUUID()+".mp4");
@@ -608,12 +670,12 @@ public final class MainActivity extends Activity {
                 if(!saved&&output!=null&&output.exists())output.delete();
             }
             final boolean ok=saved;
-            ui.post(()->{if(finishHls(job))toast(ok?"已缓存到片库":job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
+            ui.post(()->{if(finishLocalSave(job))toast(ok?"已缓存到片库":job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
         });
     }
-    private boolean finishHls(AtomicBoolean job){
-        if(isDestroyed()||isFinishing()||hlsJob!=job)return false;
-        hlsJob=null;
+    private boolean finishLocalSave(AtomicBoolean job){
+        if(isDestroyed()||isFinishing()||localSaveJob!=job)return false;
+        localSaveJob=null;
         if("offline".equals(screen))showOffline();
         return true;
     }
@@ -626,8 +688,9 @@ public final class MainActivity extends Activity {
             for(int i=0;i<media.getTrackCount();i++){
                 android.media.MediaFormat track=media.getTrackFormat(i);
                 String mime=track.getString(android.media.MediaFormat.KEY_MIME);
-                if("video/avc".equals(mime)||"video/hevc".equals(mime)){video=true;media.selectTrack(i);}
-                else if("audio/mp4a-latm".equals(mime))media.selectTrack(i);
+                if(Arrays.asList("video/avc","video/hevc","video/x-vnd.on2.vp8","video/x-vnd.on2.vp9","video/av01").contains(mime)){
+                    video=true;media.selectTrack(i);
+                }else if(Arrays.asList("audio/mp4a-latm","audio/opus","audio/vorbis").contains(mime))media.selectTrack(i);
                 else throw new IOException("Unsupported track");
             }
             if(!video)throw new IOException("Missing video");
@@ -635,7 +698,7 @@ public final class MainActivity extends Activity {
             while(media.getSampleTrackIndex()>=0){
                 if(job.get()||(media.getSampleFlags()&android.media.MediaExtractor.SAMPLE_FLAG_ENCRYPTED)!=0)
                     throw new IOException("Cannot cache");
-                sawSample=true;media.advance();
+                sawSample=true;if(!media.advance())break;
             }
             if(!sawSample)throw new IOException("Missing samples");
         }finally{media.release();}
@@ -792,24 +855,29 @@ public final class MainActivity extends Activity {
                 },"删除");
             }
         }
-        if(hlsJob!=null){
-            boolean cancelled=hlsJob.get();
-            int progress=hlsProgress.get();
-            String status=cancelled?"正在取消…":progress<0?"正在读取视频清单…":progress>=100?
+        if(localSaveJob!=null){
+            boolean cancelled=localSaveJob.get();
+            int progress=localSaveProgress.get();
+            String status=cancelled?"正在取消…":progress==-2?"正在请求网站离线授权…":progress<0?"正在读取视频清单…":progress>=100?
                 "正在检查离线文件…":"正在缓存网页视频 · "+progress+"%";
             LinearLayout job=card();
             add(job,label(status,14,FG));
-            if(!cancelled)add(job,action("取消",MUTE,CARD,0,()->{hlsJob.set(true);showOffline();}));
+            if(!cancelled)add(job,action("取消",MUTE,CARD,0,()->{
+                if(localSaveJob==null)return;
+                localSaveJob.set(true);
+                if(requestingAuthorization){offlineAuthorization.cancel();cancelPendingAuthorization();}
+                else showOffline();
+            }));
             add(list,job);any=true;pending=true;
         }
-        File[] cached=getFilesDir().listFiles((d,n)->n.matches("hls-[0-9a-f-]{36}\\.mp4"));
+        File[] cached=getFilesDir().listFiles((d,n)->n.matches("(hls-[0-9a-f-]{36}\\.mp4|offline-[0-9a-f-]{36}\\.(mp4|webm))"));
         if(cached!=null){
             Arrays.sort(cached,Comparator.comparingLong(File::lastModified).reversed());
             for(File file:cached){
                 String key="hls:"+file.getName(), category=catalog.category(key,categories);
                 if(!VideoCatalog.includes(filter,category))continue;
                 any=true;
-                String name=catalog.title(key,"网页视频");
+                String name=catalog.title(key,file.getName().startsWith("offline-")?"站点授权视频":"网页视频");
                 item(list,key,name,"已缓存 · "+size(file.length()),category,categories,()->play(Uri.fromFile(file),name),()->{
                     if(file.delete())catalog.removeVideo(key);else toast("文件未能删除");
                     showOffline();
@@ -1003,7 +1071,8 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){if(web!=null)web.onPause();if(player!=null)player.pause();super.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null&&"browser".equals(screen))web.onResume();}
     @Override protected void onDestroy(){
-        if(hlsJob!=null)hlsJob.set(true);
+        offlineAuthorization.cancel();
+        if(localSaveJob!=null)localSaveJob.set(true);
         if(browserActions!=null)browserActions.destroy();
         if(updater!=null)updater.destroy();
         ui.removeCallbacksAndMessages(null);worker.shutdown();

@@ -26,7 +26,7 @@ import org.json.JSONTokener;
 
 /** Local bookmarks and foreground gesture actions. No WebView bridge or network scraping. */
 final class BrowserActions {
-    interface Save { void confirm(URI url, String mime); }
+    interface Save { void confirm(URI url, String mime, boolean firstPartyGrant); }
     static final String HLS_MIME="application/vnd.apple.mpegurl";
     private static final String BOOKMARKS = "pages";
     private static final int MAX_BOOKMARKS = 150;
@@ -110,6 +110,16 @@ final class BrowserActions {
                 if (!(decoded instanceof String) || "null".equals(decoded)) return;
                 JSONObject result = new JSONObject((String) decoded);
                 if (!result.optBoolean("video")) return;
+                if(result.has("offline")){
+                    URI endpoint=AuthorizedFile.sameOrigin(page,result.optString("offline",null));
+                    if(endpoint==null){toast("网站配置的离线授权接口无效");return;}
+                    videoMenu=new AlertDialog.Builder(activity).setTitle("保存到片库")
+                        .setMessage("使用当前网站的登录状态申请离线授权。")
+                        .setPositiveButton("继续",(d,i)->{
+                            if(active(view)&&Objects.equals(page,view.getUrl()))save.confirm(endpoint,null,true);
+                        }).setNegativeButton("取消",null).show();
+                    return;
+                }
                 Map<URI, Source> sources = new LinkedHashMap<>();
                 JSONArray candidates = result.optJSONArray("sources");
                 if (candidates != null) for (int i = 0; i < Math.min(candidates.length(), MAX_SOURCES); i++) {
@@ -144,7 +154,7 @@ final class BrowserActions {
                 videoMenu = new AlertDialog.Builder(activity).setTitle("保存视频 · 不转码")
                     .setItems(labels, (d, i) -> {
                         Source source = options.get(i);
-                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime);
+                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime, false);
                     })
                     .setNegativeButton("取消", null).show();
             } catch (JSONException ignored) {
@@ -337,6 +347,8 @@ final class BrowserActionPolicy {
             + "const hint=t.closest('[itemprop=video],[itemtype$=VideoObject],[data-video-id]');"
             + "if(!v&&!mediaLink&&!hint)return null;"
             + "if(v&&v.mediaKeys)return {video:true,sources:[]};"
+            + "const offline=v?v.getAttribute('data-offline-endpoint'):null;"
+            + "if(offline!==null)return {video:true,offline:String(offline||'').slice(0,8193)};"
             + "const out=[],seen=new Set();"
             + "function add(url,mime,label,current){if(!url||url.length>8192||mime.length>128||seen.has(url)||out.length>=12)return;"
             + "seen.add(url);out.push({url:url,mime:mime,label:String(label||'').slice(0,160),current:current});}"

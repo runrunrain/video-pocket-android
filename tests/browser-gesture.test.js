@@ -9,7 +9,7 @@ const makeSource = (src, type, attrs = {}) => ({src, type, getAttribute: key => 
 const primary = makeSource('https://cdn.example.org/asset?id=abc', 'video/mp4');
 const alternative = makeSource('https://cdn.example.org/720.webp', 'video/webm', {'data-height': '720'});
 const video = {
-  getAttribute: k => k === 'src' ? null : '',
+  getAttribute: () => null,
   currentSrc: primary.src,
   videoHeight: 1080,
   readyState: 2,
@@ -55,4 +55,10 @@ video.mediaKeys = null;
 video.currentSrc = 'blob:https://example.org/playback';
 video.querySelectorAll = () => [playlistSrc];
 assert.deepEqual(run(hitVideo).sources.map(s => s.url), [video.currentSrc, playlistSrc.src]);
-console.log('8 actual browser long-press DOM fixture checks passed');
+video.getAttribute = k => k === 'data-offline-endpoint' ? '/api/offline/42' : null;
+assert.deepEqual(run(hitVideo), {video: true, offline: '/api/offline/42'});
+video.getAttribute = k => k === 'data-offline-endpoint' ? '' : null;
+assert.deepEqual(run(hitVideo), {video: true, offline: ''});
+video.mediaKeys = {};
+assert.deepEqual(run(hitVideo), {video: true, sources: []});
+console.log('11 actual browser long-press DOM fixture checks passed');
