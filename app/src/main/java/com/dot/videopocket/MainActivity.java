@@ -21,6 +21,7 @@ import java.net.URI;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
     static final int BG=0xff17191d, CARD=0xff22252b, BORDER=0xff353941, FG=0xfff1f3f6, MUTE=0xffb6beca, ACCENT=0xffa8c9ff;
@@ -40,6 +41,12 @@ public final class MainActivity extends Activity {
     private String currentAddress="", failedAddress="";
     private AppUpdater updater;
     private BrowserActions browserActions;
+    private SharedPreferences historyPrefs;
+    private BrowserHistory browserHistory;
+    private final HistoryNavigation historyNavigation=new HistoryNavigation();
+    private BaseAdapter historyAdapter;
+    private List<BrowserHistory.Entry> displayedHistory=Collections.emptyList();
+    private Button clearHistoryButton;
     private Button favoriteToggle;
     private ScrollView offlineScroll;
     private boolean localFullscreen, prepared, seeking;
@@ -63,6 +70,8 @@ public final class MainActivity extends Activity {
     private VideoCatalog catalog;
     private String screen="";
     private boolean savingSample;
+    private AtomicBoolean hlsJob;
+    private final AtomicInteger hlsProgress=new AtomicInteger();
     private View customVideo;
     private WebChromeClient.CustomViewCallback customCallback;
     private final Runnable refresh=new Runnable() {
@@ -77,6 +86,8 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         prefs=getSharedPreferences("video_pocket", MODE_PRIVATE);
         catalog=new VideoCatalog(prefs);
+        historyPrefs=getSharedPreferences("browser_history",MODE_PRIVATE);
+        browserHistory=new BrowserHistory(historyPrefs.getString("visits",null));
         dm=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
         blockAds=prefs.getBoolean("blockAds",true);
         root=column(); root.setBackgroundColor(BG);
@@ -142,11 +153,15 @@ public final class MainActivity extends Activity {
         if(web!=null){web.onPause();detach(web);}
         if(player!=null){player.stopPlayback();player=null;}
         screen=page;root.removeAllViews();root.setBackgroundColor(BG);
+        historyAdapter=null;clearHistoryButton=null;displayedHistory=Collections.emptyList();
         root.setFocusableInTouchMode(true);root.requestFocus();
         chrome=column();chrome.setPadding(dp(18),dp(7),dp(18),dp(7));
         LinearLayout bar=row();
         if("play".equals(page)){
             Button done=action("‹  完成",ACCENT,CARD,0,this::showOffline);bar.addView(done);gap(bar,12);
+        }
+        if("history".equals(page)){
+            bar.addView(action("‹  浏览",ACCENT,CARD,0,this::showBrowser));gap(bar,12);
         }
         TextView name=title("browser".equals(page)?"视频口袋":heading,"play".equals(page)?18:23);
         name.setSingleLine();name.setEllipsize(TextUtils.TruncateAt.END);
@@ -156,6 +171,11 @@ public final class MainActivity extends Activity {
             bar.addView(favoriteToggle);
             bar.addView(action("收藏",ACCENT,Color.TRANSPARENT,0,
                 ()->browserActions.showFavorites(this::loadSite,this::refreshBrowser)));
+            bar.addView(action("历史",ACCENT,Color.TRANSPARENT,0,this::showHistory));
+        }
+        if("history".equals(page)){
+            clearHistoryButton=action("清空",MUTE,Color.TRANSPARENT,0,this::confirmClearHistory);
+            clearHistoryButton.setContentDescription("清空浏览历史");bar.addView(clearHistoryButton);
         }
         chrome.addView(bar);root.addView(chrome);
         body=column();root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
@@ -168,7 +188,7 @@ public final class MainActivity extends Activity {
         root.addView(dock);
     }
     private void nav(String title,String page,Runnable f){
-        boolean selected=page.equals(screen);
+        boolean selected=page.equals(screen)||("browser".equals(page)&&"history".equals(screen));
         Button b=action(title,selected?ACCENT:MUTE,selected?CARD:Color.TRANSPARENT,selected?BORDER:0,f);
         b.setSelected(selected);b.setContentDescription(title+(selected?"，已选中":""));
         weight(dock,b);
@@ -228,6 +248,7 @@ public final class MainActivity extends Activity {
         URI url=Policy.https(entered);
         if(url==null || Policy.isAd(url.getHost())){toast("请输入有效的 HTTPS 网站地址");return;}
         String next=Policy.siteScope(url);
+        historyNavigation.leaving();
         resetHistory=scope!=null&&!scope.equals(next);
         scope=next;blocked.set(0);currentAddress=url.toString();failedAddress="";failedLoad=false;loading=true;
         address.setText(currentAddress);
@@ -248,9 +269,9 @@ public final class MainActivity extends Activity {
     }
     private void reloadPage(){
         if(web==null||scope==null)return;
-        if(loading){web.stopLoading();loading=false;refreshBrowser();return;}
+        if(loading){historyNavigation.leaving();web.stopLoading();loading=false;refreshBrowser();return;}
         if(failedLoad){loadSite(failedAddress.isEmpty()?currentAddress:failedAddress);return;}
-        blocked.set(0);failedLoad=false;loading=true;web.reload();refreshBrowser();
+        historyNavigation.leaving();blocked.set(0);failedLoad=false;loading=true;web.reload();refreshBrowser();
     }
     private void refreshBrowser(){
         if(!"browser".equals(screen)||web==null||webProgress==null)return;
@@ -283,6 +304,90 @@ public final class MainActivity extends Activity {
         if(status!=null && "browser".equals(screen))status.setText(blockAds?
             "拦截已开 · "+blocked.get()+" 个请求" : "广告拦截已关");
     }
+    private void recordHistory(String url,String pageTitle){
+        if(url!=null&&browserHistory.record(url,pageTitle,System.currentTimeMillis(),scope)){
+            historyPrefs.edit().putString("visits",browserHistory.encode()).apply();
+            refreshHistory();
+        }
+    }
+    private void showHistory(){
+        if("history".equals(screen))return;
+        startScreen("history","浏览历史");
+        TextView detail=label("最近访问的 "+BrowserHistory.LIMIT+" 个网址 · 仅保存在本机",13,MUTE);
+        detail.setPadding(dp(18),dp(4),dp(18),dp(10));body.addView(detail);
+        FrameLayout frames=new FrameLayout(this);
+        body.addView(frames,new LinearLayout.LayoutParams(-1,0,1));
+        TextView empty=label("还没有浏览记录",16,MUTE);empty.setGravity(Gravity.CENTER);
+        frames.addView(empty,new FrameLayout.LayoutParams(-1,-1));
+        ListView list=new ListView(this);
+        list.setPadding(dp(14),0,dp(14),dp(10));list.setClipToPadding(false);
+        list.setDivider(null);
+        frames.addView(list,new FrameLayout.LayoutParams(-1,-1));list.setEmptyView(empty);
+        historyAdapter=new BaseAdapter(){
+            @Override public int getCount(){return displayedHistory.size();}
+            @Override public BrowserHistory.Entry getItem(int position){return displayedHistory.get(position);}
+            @Override public long getItemId(int position){return position;}
+            @Override public View getView(int position,View convert,ViewGroup parent){
+                HistoryRow view=convert instanceof HistoryRow?(HistoryRow)convert:new HistoryRow();
+                view.bind(getItem(position));return view;
+            }
+        };
+        list.setAdapter(historyAdapter);refreshHistory();
+    }
+    private void refreshHistory(){
+        if(historyAdapter==null)return;
+        displayedHistory=browserHistory.recent();historyAdapter.notifyDataSetChanged();
+        clearHistoryButton.setEnabled(!displayedHistory.isEmpty());
+        clearHistoryButton.setAlpha(displayedHistory.isEmpty()?0.4f:1f);
+    }
+    private final class HistoryRow extends LinearLayout {
+        private final TextView name,url,time;
+        private final LinearLayout link;
+        private final Button remove;
+        HistoryRow(){
+            super(MainActivity.this);setOrientation(VERTICAL);
+            LinearLayout line=card();line.setOrientation(HORIZONTAL);line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setPadding(dp(12),dp(5),dp(4),dp(5));
+            link=column();link.setPadding(dp(5),dp(7),dp(5),dp(7));link.setMinimumHeight(dp(48));
+            link.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33a8c9ff),null,surface(Color.WHITE,0,8)));
+            link.setFocusable(true);
+            name=title("",16);url=label("",13,MUTE);time=label("",12,MUTE);
+            for(TextView text:new TextView[]{name,url,time}){
+                text.setSingleLine();text.setEllipsize(TextUtils.TruncateAt.END);link.addView(text);
+                text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            }
+            line.addView(link,new LinearLayout.LayoutParams(0,-2,1));
+            remove=action("移除",MUTE,Color.TRANSPARENT,0,()->{});
+            line.addView(remove);add(this,line);
+        }
+        void bind(BrowserHistory.Entry entry){
+            String displayName=entry.title.isEmpty()?URI.create(entry.url).getHost():entry.title;
+            Date visit=new Date(entry.time);
+            String stamp=android.text.format.DateFormat.getMediumDateFormat(MainActivity.this).format(visit)+" "+
+                android.text.format.DateFormat.getTimeFormat(MainActivity.this).format(visit);
+            name.setText(displayName);url.setText(entry.url);time.setText(stamp);
+            link.setContentDescription("打开 "+displayName+"，"+entry.url+"，"+stamp);
+            link.setOnClickListener(v->{showBrowser();loadSite(entry.url);});
+            remove.setContentDescription("移除 "+displayName+" 的浏览记录");
+            remove.setOnClickListener(v->{
+                if(browserHistory.remove(entry.url)){
+                    historyPrefs.edit().putString("visits",browserHistory.encode()).apply();
+                    refreshHistory();
+                }
+            });
+        }
+    }
+    private void confirmClearHistory(){
+        if(displayedHistory.isEmpty())return;
+        new AlertDialog.Builder(this).setTitle("清空浏览历史？")
+            .setMessage("这只会删除浏览历史，不影响收藏、视频或当前网页。")
+            .setNegativeButton("取消",null)
+            .setPositiveButton("清空",(dialog,which)->{
+                browserHistory.clear();historyNavigation.clear();
+                historyPrefs.edit().remove("visits").apply();
+                refreshHistory();
+            }).show();
+    }
     private void showSettings(){
         if("settings".equals(screen))return;
         startScreen("settings","设置");
@@ -294,7 +399,7 @@ public final class MainActivity extends Activity {
         add(browsing,label("在网页内长按视频，再选保存；用浏览页的星标收藏网址。",13,MUTE));
         toggle.setOnCheckedChangeListener((view,on)->{
             blockAds=on;prefs.edit().putBoolean("blockAds",on).apply();blocked.set(0);
-            if(web!=null&&scope!=null){loading=true;failedLoad=false;web.reload();}
+            if(web!=null&&scope!=null){historyNavigation.leaving();loading=true;failedLoad=false;web.reload();}
         });add(list,browsing);space(list,3);
         LinearLayout updates=card();add(updates,title("应用更新",18));
         try{add(updates,label("版本 "+getPackageManager().getPackageInfo(getPackageName(),0).versionName,14,MUTE));}
@@ -354,6 +459,8 @@ public final class MainActivity extends Activity {
                 return null;
             }
             @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){
+                if(w!=web)return;
+                historyNavigation.started(url,scope);
                 URI u=Policy.https(url);
                 if(u==null||!Policy.within(u.getHost(),scope)){
                     w.stopLoading();loading=false;refreshBrowser();return;
@@ -363,26 +470,37 @@ public final class MainActivity extends Activity {
                 refreshBrowser();
             }
             @Override public void doUpdateVisitedHistory(WebView w,String url,boolean isReload){
+                if(w!=web)return;
                 URI u=Policy.https(url);
                 if(u!=null && Policy.within(u.getHost(),scope)){
                     currentAddress=url;
                     if(address!=null&&!address.hasFocus())address.setText(url);
                     if(resetHistory){resetHistory=false;w.clearHistory();}
+                    recordHistory(historyNavigation.updated(url,w.getUrl(),scope,isReload),null);
                 }
                 refreshBrowser();
             }
             @Override public void onPageFinished(WebView w,String url){
+                if(w!=web)return;
                 if(Objects.equals(url,w.getUrl()))loading=false;
+                recordHistory(historyNavigation.finish(url,w.getUrl(),scope),w.getTitle());
                 refreshBrowser();
             }
             @Override public void onReceivedHttpError(WebView w,WebResourceRequest r,WebResourceResponse e){
-                if(r.isForMainFrame()&&e.getStatusCode()>=400&&e.getStatusCode()!=401&&e.getStatusCode()!=403)showLoadError(r.getUrl().toString());
+                if(w!=web||!r.isForMainFrame()||e.getStatusCode()<400)return;
+                String url=r.getUrl().toString();
+                historyNavigation.failed(url);
+                if(e.getStatusCode()!=401&&e.getStatusCode()!=403)showLoadError(url);
             }
             @Override public void onReceivedError(WebView w,WebResourceRequest r,WebResourceError e){
-                if(r.isForMainFrame())showLoadError(r.getUrl().toString());
+                if(w!=web||!r.isForMainFrame())return;
+                String url=r.getUrl().toString();
+                historyNavigation.failed(url);
+                showLoadError(url);
             }
             @Override public boolean onRenderProcessGone(WebView w,RenderProcessGoneDetail detail){
                 if(web==w){
+                    historyNavigation.leaving();
                     browserActions.detach(w);detach(w);w.destroy();web=null;loading=false;
                     failedLoad=scope!=null;failedAddress=currentAddress;
                     if("browser".equals(screen))showBrowser();
@@ -392,7 +510,6 @@ public final class MainActivity extends Activity {
         });
         web.setDownloadListener((url,agent,disposition,mime,len)->{
             URI u=Policy.https(url);
-            if(!Policy.isDirectVideo(u,mime)){toast("只支持网站明确提供的 HTTPS MP4 或 WebM 下载");return;}
             proposeDownload(u,mime);
         });
     }
@@ -426,9 +543,102 @@ public final class MainActivity extends Activity {
     }
 
     private void proposeDownload(URI u,String mime){
+        URI manifest=BrowserActionPolicy.playlist(u==null?null:u.toString(),mime);
+        if(manifest!=null){offerHls(manifest);return;}
         if(!Policy.isDirectVideo(u,mime)){toast("此链接不是可直接保存的视频");return;}
         chooseCategory("保存授权视频","文件来源："+u.getHost()+"\n清晰度由源文件决定。只保存你有权下载的视频。",
             currentSaveCategory(),"保存",category->enqueue(u,mime,category));
+    }
+    private void offerHls(URI manifest){
+        if(hlsJob!=null){toast("已有缓存任务正在进行");return;}
+        new AlertDialog.Builder(this).setTitle("离线缓存网页视频")
+            .setMessage("来源："+manifest.getHost()+"\n只缓存你有权保存的无加密点播。不使用网页登录信息。")
+            .setNegativeButton("取消",null).setPositiveButton("查看可用清晰度",(d,w)->inspectHls(manifest)).show();
+    }
+    private void inspectHls(URI manifest){
+        if(hlsJob!=null)return;
+        AtomicBoolean job=new AtomicBoolean();hlsJob=job;hlsProgress.set(-1);
+        toast("正在读取视频清单");if("offline".equals(screen))showOffline();
+        worker.execute(()->{
+            try{
+                String text=HlsCache.playlist(manifest,job::get);
+                List<ClearHls.Variant> variants=ClearHls.variants(manifest,text);
+                ClearHls.Plan direct=variants.isEmpty()?ClearHls.media(manifest,text):null;
+                ui.post(()->{
+                    if(!finishHls(job)||job.get())return;
+                    if(direct!=null){chooseHlsCategory(manifest,direct,"源清晰度");return;}
+                    String[] labels=new String[variants.size()];
+                    for(int i=0;i<labels.length;i++)labels[i]=variants.get(i).label;
+                    new AlertDialog.Builder(this).setTitle("选择源站提供的清晰度")
+                        .setItems(labels,(d,i)->chooseHlsCategory(variants.get(i).uri,null,labels[i]))
+                        .setNegativeButton("取消",null).show();
+                });
+            }catch(IOException|RuntimeException ignored){
+                ui.post(()->{if(finishHls(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
+            }
+        });
+    }
+    private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality){
+        chooseCategory("缓存 · "+quality,"保存为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。",
+            currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category));
+    }
+    private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category){
+        if(hlsJob!=null){toast("已有缓存任务正在进行");return;}
+        AtomicBoolean job=new AtomicBoolean();hlsJob=job;hlsProgress.set(0);
+        toast("正在缓存，可在片库查看");if("offline".equals(screen))showOffline();
+        File dir=getFilesDir(), cacheDir=getCacheDir();
+        worker.execute(()->{
+            File temp=null,output=null;
+            boolean saved=false;
+            try{
+                ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,job::get));
+                temp=File.createTempFile("hls-cache-", ".part",cacheDir);
+                HlsCache.download(chosen,temp,job::get,hlsProgress::set);
+                validateClearVideo(temp,job);
+                if(!job.get()){
+                    output=new File(dir,"hls-"+UUID.randomUUID()+".mp4");
+                    if(!temp.renameTo(output))throw new IOException("Move");
+                    String key="hls:"+output.getName();
+                    catalog.move(key,category);catalog.renameVideo(key,"网页视频 · "+quality);
+                    saved=true;
+                }
+            }catch(IOException|RuntimeException ignored){}
+            finally{
+                if(temp!=null&&temp.exists())temp.delete();
+                if(!saved&&output!=null&&output.exists())output.delete();
+            }
+            final boolean ok=saved;
+            ui.post(()->{if(finishHls(job))toast(ok?"已缓存到片库":job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
+        });
+    }
+    private boolean finishHls(AtomicBoolean job){
+        if(isDestroyed()||isFinishing()||hlsJob!=job)return false;
+        hlsJob=null;
+        if("offline".equals(screen))showOffline();
+        return true;
+    }
+    private static void validateClearVideo(File file,AtomicBoolean job)throws IOException{
+        android.media.MediaExtractor media=new android.media.MediaExtractor();
+        try{
+            media.setDataSource(file.getAbsolutePath());
+            if(media.getDrmInitData()!=null)throw new IOException("Protected stream");
+            boolean video=false;
+            for(int i=0;i<media.getTrackCount();i++){
+                android.media.MediaFormat track=media.getTrackFormat(i);
+                String mime=track.getString(android.media.MediaFormat.KEY_MIME);
+                if("video/avc".equals(mime)||"video/hevc".equals(mime)){video=true;media.selectTrack(i);}
+                else if("audio/mp4a-latm".equals(mime))media.selectTrack(i);
+                else throw new IOException("Unsupported track");
+            }
+            if(!video)throw new IOException("Missing video");
+            boolean sawSample=false;
+            while(media.getSampleTrackIndex()>=0){
+                if(job.get()||(media.getSampleFlags()&android.media.MediaExtractor.SAMPLE_FLAG_ENCRYPTED)!=0)
+                    throw new IOException("Cannot cache");
+                sawSample=true;media.advance();
+            }
+            if(!sawSample)throw new IOException("Missing samples");
+        }finally{media.release();}
     }
     private interface CategoryChoice { void choose(String id); }
     private String currentSaveCategory(){
@@ -517,14 +727,16 @@ public final class MainActivity extends Activity {
         }).setNegativeButton("完成",null).show();
     }
     private void enterDownload(){
-        EditText input=new EditText(this);input.setHint("https://…/video.mp4");input.setSingleLine();
+        EditText input=new EditText(this);input.setHint("https://…/video.mp4 或 .m3u8");input.setSingleLine();
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
         LinearLayout inputContainer=column();inputContainer.setPadding(dp(20),dp(8),dp(20),0);
         inputContainer.addView(input,new LinearLayout.LayoutParams(-1,dp(52)));
-        new AlertDialog.Builder(this).setTitle("添加授权视频直链").setMessage("使用公开的 HTTPS MP4 或 WebM 直链，不导入登录信息。")
+        new AlertDialog.Builder(this).setTitle("添加授权视频直链").setMessage("使用公开的 HTTPS MP4、WebM 或无加密 HLS 点播清单，不导入登录信息。")
             .setView(inputContainer).setNegativeButton("取消",null).setPositiveButton("继续",(d,w)->{
                 URI u=Policy.https(input.getText().toString());
-                if(!Policy.isDirectVideo(u,null)){toast("请使用有效的 MP4 或 WebM 直链");return;}
+                if(!Policy.isDirectVideo(u,null)&&BrowserActionPolicy.playlist(input.getText().toString(),null)==null){
+                    toast("请使用有效的 MP4、WebM 或 HLS 清单地址");return;
+                }
                 proposeDownload(u,null);
             }).show();
     }
@@ -576,6 +788,30 @@ public final class MainActivity extends Activity {
                 item(list,key,name,size(f.length()),category,categories,()->play(Uri.fromFile(f),name),()->{
                     if(!f.delete())toast("文件未能删除");
                     else catalog.removeVideo(key);
+                    showOffline();
+                },"删除");
+            }
+        }
+        if(hlsJob!=null){
+            boolean cancelled=hlsJob.get();
+            int progress=hlsProgress.get();
+            String status=cancelled?"正在取消…":progress<0?"正在读取视频清单…":progress>=100?
+                "正在检查离线文件…":"正在缓存网页视频 · "+progress+"%";
+            LinearLayout job=card();
+            add(job,label(status,14,FG));
+            if(!cancelled)add(job,action("取消",MUTE,CARD,0,()->{hlsJob.set(true);showOffline();}));
+            add(list,job);any=true;pending=true;
+        }
+        File[] cached=getFilesDir().listFiles((d,n)->n.matches("hls-[0-9a-f-]{36}\\.mp4"));
+        if(cached!=null){
+            Arrays.sort(cached,Comparator.comparingLong(File::lastModified).reversed());
+            for(File file:cached){
+                String key="hls:"+file.getName(), category=catalog.category(key,categories);
+                if(!VideoCatalog.includes(filter,category))continue;
+                any=true;
+                String name=catalog.title(key,"网页视频");
+                item(list,key,name,"已缓存 · "+size(file.length()),category,categories,()->play(Uri.fromFile(file),name),()->{
+                    if(file.delete())catalog.removeVideo(key);else toast("文件未能删除");
                     showOffline();
                 },"删除");
             }
@@ -767,6 +1003,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){if(web!=null)web.onPause();if(player!=null)player.pause();super.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null&&"browser".equals(screen))web.onResume();}
     @Override protected void onDestroy(){
+        if(hlsJob!=null)hlsJob.set(true);
         if(browserActions!=null)browserActions.destroy();
         if(updater!=null)updater.destroy();
         ui.removeCallbacksAndMessages(null);worker.shutdown();

@@ -40,6 +40,13 @@ public final class BrowserActionsTest {
         media(null, "file:///video.mp4", "video/mp4");
         eq("https://example.org/video.mp4?t=2", BrowserActionPolicy.media("https://example.org/video.mp4?t=2#t=3", "").toString());
         eq("https://example.org/a%2Fb.mp4?value=%2f", BrowserActionPolicy.media("HTTPS://example.org/a%2Fb.mp4?value=%2f", "").toString());
+        eq(URI.create("https://example.org/public/a.m3u8?q=%2f"),
+            BrowserActionPolicy.playlist("HTTPS://example.org/public/a.m3u8?q=%2f#position",""));
+        eq(URI.create("https://example.org/public/index"),
+            BrowserActionPolicy.playlist("https://example.org/public/index","application/x-mpegurl"));
+        eq(null,BrowserActionPolicy.playlist("https://example.org/public/video.mpd","application/dash+xml"));
+        eq(null,BrowserActionPolicy.playlist("blob:https://example.org/public/index","application/x-mpegurl"));
+        eq(null,BrowserActionPolicy.playlist("https://ads.doubleclick.net/ad.m3u8",""));
         eq("你好 720p", BrowserActionPolicy.label("  你好\n\u202e720p "));
         eq("", BrowserActionPolicy.label(null));
         StringBuilder longName = new StringBuilder();

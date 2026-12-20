@@ -42,4 +42,17 @@ assert.deepEqual(run({closest: k => k === 'a[href]' ? link : null}, null), {
 assert.deepEqual(run({closest: k => k.includes('data-video-id') ? {} : null}), {video: true, sources: []});
 video.mediaKeys = {};
 assert.deepEqual(run(hitVideo), {video: true, sources: []});
-console.log('6 actual browser long-press DOM fixture checks passed');
+const playlistLink = {
+  href: 'https://example.org/public/stream',
+  getAttribute: key => key === 'type' ? 'application/vnd.apple.mpegurl' : null,
+  querySelectorAll: () => [],
+};
+assert.deepEqual(run({closest: k => k === 'a[href]' ? playlistLink : null}), {
+  video: true, sources: [{url: playlistLink.href, mime: 'application/vnd.apple.mpegurl', label: '', current: true}],
+});
+const playlistSrc = makeSource('https://example.org/public/master.m3u8', 'application/x-mpegurl');
+video.mediaKeys = null;
+video.currentSrc = 'blob:https://example.org/playback';
+video.querySelectorAll = () => [playlistSrc];
+assert.deepEqual(run(hitVideo).sources.map(s => s.url), [video.currentSrc, playlistSrc.src]);
+console.log('8 actual browser long-press DOM fixture checks passed');

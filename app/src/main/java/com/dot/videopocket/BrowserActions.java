@@ -27,6 +27,7 @@ import org.json.JSONTokener;
 /** Local bookmarks and foreground gesture actions. No WebView bridge or network scraping. */
 final class BrowserActions {
     interface Save { void confirm(URI url, String mime); }
+    static final String HLS_MIME="application/vnd.apple.mpegurl";
     private static final String BOOKMARKS = "pages";
     private static final int MAX_BOOKMARKS = 150;
     private static final int MAX_SOURCES = 12;
@@ -115,28 +116,32 @@ final class BrowserActions {
                     JSONObject item = candidates.optJSONObject(i);
                     if (item == null) continue;
                     URI uri = BrowserActionPolicy.media(item.optString("url"), item.optString("mime"));
-                    if (uri == null || sources.containsKey(uri)) continue;
-                    String mime = BrowserActionPolicy.format(uri, item.optString("mime"));
-                    if (mime == null) continue;
+                    String mime = uri==null?null:BrowserActionPolicy.format(uri,item.optString("mime"));
+                    if(uri==null){
+                        uri=BrowserActionPolicy.playlist(item.optString("url"),item.optString("mime"));
+                        if(uri!=null)mime=HLS_MIME;
+                    }
+                    if(uri==null||mime==null||sources.containsKey(uri))continue;
                     String label = BrowserActionPolicy.label(item.optString("label"));
                     boolean current = item.optBoolean("current");
-                    String title = current ? "保存当前原文件" : "保存可用版本";
-                    if (!label.isEmpty()) title += " · " + label;
-                    title += " · " + ("video/webm".equals(mime) ? "WebM" : "MP4");
-                    if (!current && label.isEmpty()) title += " " + (sources.size() + 1);
+                    boolean hls=HLS_MIME.equals(mime);
+                    String title = hls ? "离线缓存 · HLS" : current ? "保存当前原文件" : "保存可用版本";
+                    if (!hls&&!label.isEmpty()) title += " · " + label;
+                    if(!hls)title += " · " + ("video/webm".equals(mime) ? "WebM" : "MP4");
+                    if (!hls&&!current && label.isEmpty()) title += " " + (sources.size() + 1);
                     sources.put(uri, new Source(uri, mime, title));
                 }
                 if (sources.isEmpty()) {
                     videoMenu = new AlertDialog.Builder(activity)
-                        .setTitle("此视频没有可直接保存的原文件")
-                        .setMessage("仅支持网页明确提供的 HTTPS MP4 或 WebM。分段流、受保护媒体和仅能在线播放的视频不会被提取。")
+                        .setTitle("未找到可保存的视频来源")
+                        .setMessage("支持网页公开提供的 HTTPS MP4、WebM 和部分无加密 HLS 点播。仅暴露 blob 地址、受保护或无法独立访问的来源不能保存。")
                         .setPositiveButton("知道了", null).show();
                     return;
                 }
                 List<Source> options = new ArrayList<>(sources.values());
                 String[] labels = new String[options.size()];
                 for (int i = 0; i < labels.length; i++) labels[i] = options.get(i).label;
-                videoMenu = new AlertDialog.Builder(activity).setTitle("保存视频原文件 · 不转码")
+                videoMenu = new AlertDialog.Builder(activity).setTitle("保存视频 · 不转码")
                     .setItems(labels, (d, i) -> {
                         Source source = options.get(i);
                         if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime);
@@ -286,6 +291,15 @@ final class BrowserActionPolicy {
         return URI.create("https" + s.substring(s.indexOf(':')));
     }
 
+    static URI playlist(String raw,String mime){
+        URI url=Policy.https(raw);
+        if(url==null||Policy.isAd(url.getHost()))return null;
+        String value=url.toASCIIString();
+        if(url.getRawFragment()!=null)value=value.substring(0,value.lastIndexOf('#'));
+        URI normalized=Policy.https("https"+value.substring(value.indexOf(':')));
+        return ClearHls.isManifest(normalized,mime)?normalized:null;
+    }
+
     static String format(URI u, String declared) {
         String path = u.getPath().toLowerCase(Locale.ROOT);
         String mime = declared == null ? "" : declared.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
@@ -317,8 +331,9 @@ final class BrowserActionPolicy {
             + "let v=t.closest('video');"
             + "if(!v&&anchor){const within=anchor.querySelectorAll('video');"
             + "if(within.length===1)v=within[0];}"
-            + "const mediaLink=anchor&&(/\\.(mp4|webm)$/i.test(new URL(anchor.href).pathname)||"
-            + "/^video\\/(mp4|webm)(;|$)/i.test(anchor.getAttribute('type')||''));"
+            + "let mediaLink=false;"
+            + "if(anchor)try{mediaLink=/\\.(mp4|webm|m3u8)$/i.test(new URL(anchor.href).pathname)||"
+            + "/^(video\\/(mp4|webm)|application\\/(vnd\\.apple\\.|x-)mpegurl)(;|$)/i.test(anchor.getAttribute('type')||'');}catch(e){};"
             + "const hint=t.closest('[itemprop=video],[itemtype$=VideoObject],[data-video-id]');"
             + "if(!v&&!mediaLink&&!hint)return null;"
             + "if(v&&v.mediaKeys)return {video:true,sources:[]};"

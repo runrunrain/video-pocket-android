@@ -1,0 +1,100 @@
+package com.dot.videopocket;
+
+import java.io.IOException;
+import java.net.URI;
+import java.util.List;
+
+public final class ClearHlsTest {
+    private static final URI BASE=URI.create("https://video.example.com/vod/index.m3u8");
+    private static final String HEADER="#EXTM3U\n#EXT-X-VERSION:7\n";
+    private static final String MEDIA=HEADER+
+        "#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"+
+        "#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.8,\nsegment0.m4s\n#EXTINF:1.1,\nsegment1.m4s?version=2\n#EXT-X-ENDLIST\n";
+    private static final String MASTER=HEADER+
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"+
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"avc1.64001F,mp4a.40.2\",RESOLUTION=1280x720,CLOSED-CAPTIONS=NONE\n720/index.m3u8\n"+
+        "#EXT-X-STREAM-INF:BANDWIDTH=500000\n360/index.m3u8\n";
+
+    @FunctionalInterface private interface Operation {void run() throws IOException;}
+    private static int checks;
+
+    private static void check(boolean assertion,String name){
+        if(!assertion)throw new AssertionError(name);
+        checks++;
+    }
+
+    private static void rejects(Operation action,String name){
+        try{action.run();}
+        catch(IOException expected){checks++;return;}
+        throw new AssertionError("Expected rejection: "+name);
+    }
+
+    public static void main(String[] args) throws IOException{
+        check(ClearHls.isManifest(BASE,null),"recognized extension");
+        check(ClearHls.isManifest(BASE.resolve("other"),"Application/Vnd.Apple.MpegURL; charset=utf-8"),"recognized MIME");
+        check(ClearHls.isManifest(BASE.resolve("STREAM.M3U8?quality=4"),null),"uppercase extension");
+        check(!ClearHls.isManifest(BASE.resolve("video.mp4"),"video/mp4"),"ordinary file");
+        check(!ClearHls.isManifest(URI.create("http://video.example.com/hls.m3u8"),null),"plain http");
+        check(!ClearHls.isManifest(URI.create("https://doubleclick.net/hls.m3u8"),null),"blocked domain");
+
+        check(ClearHls.reference(BASE,"?quality=720").equals(BASE.resolve("/vod/index.m3u8?quality=720")),"query only");
+        check(ClearHls.reference(BASE,"../clip/init.mp4").equals(BASE.resolve("/clip/init.mp4")),"relative path");
+        check(ClearHls.reference(BASE,"https://VIDEO.example.com:443/vod/s.m4s").getPort()==443,"same default port");
+        rejects(()->ClearHls.reference(BASE,"https://video.example.com:444/segment.m4s"),"other port");
+        rejects(()->ClearHls.reference(BASE,"http://video.example.com/segment.m4s"),"non HTTPS reference");
+        rejects(()->ClearHls.reference(BASE,"//cdn.video.example.com/segment.m4s"),"cross host");
+        rejects(()->ClearHls.reference(BASE,"https://user@video.example.com/segment.m4s"),"user information");
+        rejects(()->ClearHls.reference(BASE,"#local"),"fragment");
+        rejects(()->ClearHls.reference(BASE,"segment as text.m4s"),"invalid URI");
+        rejects(()->ClearHls.reference(BASE,""),"empty URI");
+
+        List<ClearHls.Variant> variants=ClearHls.variants(BASE,MASTER);
+        check(variants.size()==2,"two variants");
+        check(variants.get(0).uri.equals(BASE.resolve("720/index.m3u8")),"relative variant");
+        check(variants.get(0).label.startsWith("720p"),"declared quality");
+        check(variants.get(1).label.equals("500 kbps"),"no invented resolution");
+        check(ClearHls.variants(BASE,MEDIA).isEmpty(),"media is not a multivariant");
+        ClearHls.Plan plan=ClearHls.media(BASE,MEDIA.replace("\n","\r\n"));
+        check(plan.initialization.equals(BASE.resolve("init.mp4")),"initialization path");
+        check(plan.segments.size()==2,"two segments");
+        check(plan.segments.get(0).equals(BASE.resolve("segment0.m4s")),"segment order");
+        check(plan.segments.get(1).equals(BASE.resolve("segment1.m4s?version=2")),"segment query");
+        check(ClearHls.media(BASE,MEDIA.replace("#EXT-X-PLAYLIST-TYPE:VOD\n","# example comment\n")).segments.size()==2,"completed implicit VOD");
+
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("BANDWIDTH=1000000","BANDWIDTH=0")),"zero bandwidth");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("BANDWIDTH=1000000","BANDWIDTH=1000000,BANDWIDTH=1000001")),"duplicate attributes");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("CLOSED-CAPTIONS=NONE","AUDIO=\"alternative\"")),"alternate audio");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("CLOSED-CAPTIONS=NONE","HDCP-LEVEL=TYPE-0")),"protected variant");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("720/index.m3u8","https://example.org/variant.m3u8")),"cross origin variant");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("360/index.m3u8","720/index.m3u8")),"duplicate variant");
+        rejects(()->ClearHls.variants(BASE,MASTER.replace("360/index.m3u8","")),"missing variant URI");
+        rejects(()->ClearHls.variants(BASE,MASTER+"#EXT-X-SESSION-KEY:METHOD=NONE\n"),"session key rejected");
+        rejects(()->ClearHls.variants(BASE,MASTER+MEDIA),"mixed media and variants");
+        rejects(()->ClearHls.media(BASE,MASTER),"media parser rejects master");
+        rejects(()->ClearHls.variants(BASE,MEDIA.replace("#EXT-X-ENDLIST\n","")),"inspection rejects live media");
+
+        for(String tag:new String[]{
+            "#EXT-X-KEY:METHOD=NONE", "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"",
+            "#EXT-X-DISCONTINUITY", "#EXT-X-DISCONTINUITY-SEQUENCE:0", "#EXT-X-BYTERANGE:24@0",
+            "#EXT-X-DEFINE:NAME=\"hello\",VALUE=\"example.com\"","#EXT-X-GAP",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"alternate\"", "#EXT-X-I-FRAMES-ONLY", "#EXT-X-PART:DURATION=0.4"
+        })rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTINF:1.1,",tag+"\n#EXTINF:1.1,")),tag);
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("MEDIA-SEQUENCE:0","MEDIA-SEQUENCE:7")),"incomplete sequence");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("TYPE:VOD","TYPE:EVENT")),"explicit event");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXT-X-MAP:URI=\"init.mp4\"\n","")),"missing map");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("URI=\"init.mp4\"","URI=\"init.mp4\",BYTERANGE=\"10@12\"")),"byte-range map");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTINF:1.1,","#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:1.1,")),"changed map");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("init.mp4","https://elsewhere.example/init.mp4")),"cross origin map");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("segment0.m4s","https://elsewhere.example/segment.m4s")),"cross origin segment");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("segment1.m4s?version=2","segment0.m4s")),"repeated segment");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("segment0.m4s","init.mp4")),"map must be separate");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTINF:2.8,","#EXTINF:5.1,")),"duration exceeding target");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTINF:2.8,","#EXTINF:-2,")),"negative duration");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTINF:2.8,","#EXTINF:2.8")),"malformed duration");
+        rejects(()->ClearHls.media(BASE,MEDIA+"other.m4s\n"),"trailing media after ENDLIST");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTM3U","#EXTXYZZ")),"wrong format");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("VERSION:7","VERSION:2")),"missing fMP4 protocol level");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("segment0.m4s","segment0.m4s\u0000")),"control character");
+        System.out.println("ClearHlsTest: "+checks+" passed");
+    }
+}
