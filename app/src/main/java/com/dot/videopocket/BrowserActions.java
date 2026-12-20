@@ -34,7 +34,7 @@ final class BrowserActions {
     private final Activity activity;
     private final SharedPreferences prefs;
     private WebView installed;
-    private AlertDialog videoMenu;
+    private android.app.Dialog videoMenu;
     private float downX;
     private float downY;
     private long gesture;
@@ -147,13 +147,8 @@ final class BrowserActions {
                     String label = BrowserActionPolicy.label(item.optString("label"));
                     boolean current = item.optBoolean("current");
                     boolean hls=HLS_MIME.equals(mime);
-                    // Quality leads the label; the container is secondary to the viewer.
-                    String title = hls ? "下载" + (label.isEmpty() ? "" : " · " + label) + (current ? " · 正在播放" : "")
-                        : current ? "保存当前原文件" : "保存可用版本";
-                    if (!hls&&!label.isEmpty()) title += " · " + label;
-                    if(!hls)title += " · " + ("video/webm".equals(mime) ? "WebM" : "MP4");
-                    if (!hls&&!current && label.isEmpty()) title += " " + (sources.size() + 1);
-                    sources.put(uri, new Source(uri, mime, title));
+                    String title=label.isEmpty()?(hls?"查看可用画质":"原始文件") : label;
+                    sources.put(uri,new Source(uri,mime,title,current));
                 }
                 if (sources.isEmpty()) {
                     videoMenu = new AlertDialog.Builder(activity)
@@ -163,15 +158,19 @@ final class BrowserActions {
                     return;
                 }
                 List<Source> options = new ArrayList<>(sources.values());
-                String[] labels = new String[options.size()];
-                for (int i = 0; i < labels.length; i++) labels[i] = options.get(i).label;
-                boolean qualities = options.size() > 1;
-                videoMenu = new AlertDialog.Builder(activity).setTitle(qualities ? "保存视频 · 选择清晰度" : "保存视频")
-                    .setItems(labels, (d, i) -> {
-                        Source source = options.get(i);
-                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime, false, pageTitle);
-                    })
-                    .setNegativeButton("取消", null).show();
+                videoMenu=new PocketSheet(activity,"保存视频",options.size()+" 个可用来源  ·  选择版本后确认分类")
+                    .present(options.size(),(row,i)->{
+                        Source source=options.get(i);
+                        String format=HLS_MIME.equals(source.mime)?"HLS":"video/webm".equals(source.mime)?"WebM":"MP4";
+                        String detail=(source.current?"正在播放  ·  ":"")+source.url.getHost();
+                        row.fill(format,source.label, "来源 "+(i+1)+"  ·  "+detail,source.current?0xff75e2c4:PocketSheet.tint(format));
+                        if(source.current)row.detail.setTextColor(0xff75e2c4);
+                        else row.detail.setTextColor(MainActivity.MUTE);
+                        row.tail.setText("↓");row.tail.setTextColor(MainActivity.ACCENT);
+                    },i->{
+                        Source source=options.get(i);
+                        if(active(view)&&Objects.equals(page,view.getUrl()))save.confirm(source.url,source.mime,false,pageTitle);
+                    });
             } catch (JSONException ignored) {
                 // Unexpected output from an untrusted page cannot create a download.
             }
@@ -207,19 +206,18 @@ final class BrowserActions {
         }
         List<String> urls = new ArrayList<>(items.keySet());
         java.util.Collections.reverse(urls);
-        String[] display = new String[urls.size()];
-        for (int i = 0; i < display.length; i++) {
-            String url = urls.get(i);
-            display[i] = items.get(url) + "  ·  " + URI.create(url).getHost();
-        }
-        new AlertDialog.Builder(activity).setTitle("网址收藏 · " + display.length)
-            .setItems(display, (dialog, index) -> favoriteActions(urls.get(index), items.get(urls.get(index)), open, changed))
-            .setNegativeButton("完成", null).show();
+        new PocketSheet(activity,"网址收藏",urls.size()+" 个网址  ·  最近添加优先")
+            .present(urls.size(),(row,i)->{
+                String url=urls.get(i),host=URI.create(url).getHost();
+                String shortHost=host.startsWith("www.")?host.substring(4):host;
+                row.fill(shortHost.substring(0,1).toUpperCase(java.util.Locale.ROOT),items.get(url),host,PocketSheet.tint(host));
+                row.more(()->favoriteActions(url,items.get(url),open,changed));
+            },i->open.accept(urls.get(i)));
     }
 
     private void favoriteActions(String url, String name, Consumer<String> open, Runnable changed) {
-        new AlertDialog.Builder(activity).setTitle(name).setItems(new String[]{"打开网址", "重命名收藏", "移除收藏"},
-            (dialog, index) -> {
+        PocketSheet.choices(activity,name,URI.create(url).getHost(),new String[]{"打开网址", "重命名收藏", "移除收藏"},-1,
+            index -> {
                 if (index == 0) open.accept(url);
                 else if (index == 1) renameFavorite(url, name, changed);
                 else new AlertDialog.Builder(activity).setTitle("移除收藏？")
@@ -230,7 +228,7 @@ final class BrowserActions {
                         writeBookmarks(items);
                         changed.run();
                     }).setNegativeButton("取消", null).show();
-            }).setNegativeButton("返回收藏", (dialog, index) -> showFavorites(open, changed)).show();
+            });
     }
 
     private void renameFavorite(String url, String name, Runnable changed) {
@@ -289,7 +287,8 @@ final class BrowserActions {
         final URI url;
         final String mime;
         final String label;
-        Source(URI url, String mime, String label) { this.url = url; this.mime = mime; this.label = label; }
+        final boolean current;
+        Source(URI url, String mime, String label,boolean current) { this.current=current; this.url = url; this.mime = mime; this.label = label; }
     }
 }
 
