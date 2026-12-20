@@ -16,20 +16,25 @@ const video = {
   mediaKeys: null,
   querySelectorAll: () => [alternative, primary],
 };
-function run(target, v = {width: 300, offsetLeft: 12, offsetTop: 17}) {
+function run(target, v = {width: 300, offsetLeft: 12, offsetTop: 17}, page = {}) {
   const context = {
     URL,
-    window: {innerWidth: 300, visualViewport: v},
-    document: {elementFromPoint: (x,y) => {
-      assert.equal(x, v ? 87 : 75);
-      assert.equal(y, v ? 167 : 150);
-      return target;
-    }},
+    window: {innerWidth: 300, innerHeight: 640, visualViewport: v, ...page.globals},
+    document: {
+      title: page.title || '',
+      elementFromPoint: (x,y) => {
+        assert.equal(x, v ? 87 : 75);
+        assert.equal(y, v ? 167 : 150);
+        return target;
+      },
+      querySelectorAll: () => page.videos || [],
+      querySelector: () => null,
+    },
   };
   return JSON.parse(JSON.stringify(vm.runInNewContext(source, context)));
 }
 const hitVideo = {closest: k => k === 'video' ? video : null};
-assert.deepEqual(run(hitVideo), {video: true, sources: [
+assert.deepEqual(run(hitVideo), {video: true, title: '', sources: [
   {url: primary.src, mime: 'video/mp4', label: '1080p', current: true},
   {url: alternative.src, mime: 'video/webm', label: '720p', current: false},
 ]});
@@ -37,9 +42,9 @@ assert.equal(run(none), null);
 assert.equal(run({closest: k => k.includes('input') ? {} : video}), null);
 const link = {href: 'https://example.org/a.mp4', getAttribute: () => null, querySelectorAll: () => []};
 assert.deepEqual(run({closest: k => k === 'a[href]' ? link : null}, null), {
-  video: true, sources: [{url: link.href, mime: '', label: '', current: true}],
+  video: true, title: '', sources: [{url: link.href, mime: '', label: '', current: true}],
 });
-assert.deepEqual(run({closest: k => k.includes('data-video-id') ? {} : null}), {video: true, sources: []});
+assert.deepEqual(run({closest: k => k.includes('data-video-id') ? {} : null}), {video: true, title: '', sources: []});
 video.mediaKeys = {};
 assert.deepEqual(run(hitVideo), {video: true, sources: []});
 const playlistLink = {
@@ -48,7 +53,7 @@ const playlistLink = {
   querySelectorAll: () => [],
 };
 assert.deepEqual(run({closest: k => k === 'a[href]' ? playlistLink : null}), {
-  video: true, sources: [{url: playlistLink.href, mime: 'application/vnd.apple.mpegurl', label: '', current: true}],
+  video: true, title: '', sources: [{url: playlistLink.href, mime: 'application/vnd.apple.mpegurl', label: '', current: true}],
 });
 const playlistSrc = makeSource('https://example.org/public/master.m3u8', 'application/x-mpegurl');
 video.mediaKeys = null;

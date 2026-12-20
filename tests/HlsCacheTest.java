@@ -39,6 +39,75 @@ public final class HlsCacheTest {
         reject(join(box("moof",box("senc",metadata)),mdat),false,1024);
         match(join(moof,box("mdat","ordinary senc bytes".getBytes(StandardCharsets.US_ASCII))),false,1024);
         System.out.println(count+" fMP4 cache checks passed");
+        ts();
+    }
+    /** Realistic 188-byte packets, plus the 192 (M2TS) and 204 (FEC) variants. */
+    private static byte[] transport(int size,int packets)throws IOException{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        for(int p=0;p<packets;p++){
+            byte[] packet=new byte[size];
+            Arrays.fill(packet,(byte)(0x31+p));
+            if(size==192){packet[0]=0x21;packet[1]=0x00;packet[2]=0x01;packet[3]=0x00;packet[4]=0x47;}
+            else{packet[0]=0x47;if(size==204)Arrays.fill(packet,188,204,(byte)0xff);}
+            out.write(packet);
+        }
+        return out.toByteArray();
+    }
+    private static void copyTs(byte[] bytes,ByteArrayOutputStream out,int[] packet,long max)throws IOException{
+        HlsCache.copyTs(new ByteArrayInputStream(bytes),out,new HlsCache.Budget(max),packet);
+    }
+    private static void matchTs(byte[] bytes,int[] packet)throws IOException{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        copyTs(bytes,out,packet,1<<20);
+        if(!Arrays.equals(bytes,out.toByteArray()))throw new AssertionError("TS bytes changed");
+        count++;
+    }
+    private static void rejectTs(byte[] bytes,int[] packet)throws IOException{
+        try{matchTs(bytes,packet);}catch(IOException expected){count++;return;}
+        throw new AssertionError("Invalid TS segment was accepted");
+    }
+    private static void eq(Object want,Object got){
+        if(!java.util.Objects.equals(want,got))throw new AssertionError("expected="+want+", got="+got);
+        count++;
+    }
+    private static void ts()throws IOException{
+        int[] packet={0};
+        byte[] stream=transport(188,7);
+        matchTs(stream,packet);
+        if(packet[0]!=188)throw new AssertionError("188-byte detection");
+        matchTs(stream,packet);
+        rejectTs(transport(192,7),packet);
+        packet[0]=0;
+        matchTs(transport(192,7),packet);
+        if(packet[0]!=192)throw new AssertionError("192-byte detection");
+        packet[0]=0;
+        matchTs(transport(204,7),packet);
+        if(packet[0]!=204)throw new AssertionError("204-byte detection");
+        packet[0]=0;
+        matchTs(transport(188,1),packet);
+        rejectTs("<!DOCTYPE html><html><body>404 Not Found</body></html>".getBytes(StandardCharsets.US_ASCII),packet);
+        rejectTs(new byte[0],packet);
+        rejectTs(Arrays.copyOf(stream,stream.length-100),packet);
+        byte[] lost=stream.clone();
+        lost[188*3]=0;
+        rejectTs(lost,packet);
+        byte[] bogus=transport(188,7);
+        bogus[0]=0x50;
+        rejectTs(bogus,packet);
+        packet[0]=0;
+        rejectTs(transport(192,1),packet);
+        packet[0]=0;
+        boolean budgetHeld=false;
+        try{copyTs(stream,new ByteArrayOutputStream(),packet,188*3);}catch(IOException expected){budgetHeld=true;}
+        if(!budgetHeld)throw new AssertionError("Budget ignored");
+        count++;
+        eq("https://cn.example.com/",HlsCache.refererOrigin("https://CN.example.com/view_video.php?viewkey=ph_1#top"));
+        eq("https://www.example.org/",HlsCache.refererOrigin("https://www.example.org:443/"));
+        eq(null,HlsCache.refererOrigin(null));
+        eq(null,HlsCache.refererOrigin("http://www.example.org/"));
+        eq(null,HlsCache.refererOrigin("https://doubleclick.net/"));
+        eq(null,HlsCache.refererOrigin("https://user@www.example.org/"));
+        System.out.println(count+" MPEG-TS cache checks passed in total");
     }
     private static byte[] box(String type,byte[] payload)throws IOException{
         ByteArrayOutputStream output=new ByteArrayOutputStream();

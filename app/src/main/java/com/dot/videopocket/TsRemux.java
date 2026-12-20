@@ -1,0 +1,100 @@
+package com.dot.videopocket;
+
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Lossless MPEG-TS to MP4 remux with the platform extractor and muxer: samples are
+ * copied, never decoded or re-encoded. Any failure leaves the target deleted so the
+ * caller can keep the transport stream instead of a broken MP4.
+ */
+final class TsRemux {
+    private static final long MAX_BYTES=HlsCache.MEDIA_LIMIT;
+    private static final int MIN_BUFFER=4*1024*1024, MAX_BUFFER=64*1024*1024;
+
+    private TsRemux(){}
+
+    static void toMp4(File source,File target,BooleanSupplier cancel) throws IOException {
+        MediaExtractor extractor=new MediaExtractor();
+        MediaMuxer muxer=null;
+        boolean finished=false;
+        try{
+            long bytes=source.length();
+            if(bytes<188||bytes>MAX_BYTES)throw new IOException("Source size");
+            extractor.setDataSource(source.getAbsolutePath());
+            int count=extractor.getTrackCount();
+            List<Integer> selected=new ArrayList<>();
+            boolean video=false;
+            for(int i=0;i<count;i++){
+                String mime=extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if(mime==null)continue;
+                if(!video&&("video/avc".equals(mime)||"video/hevc".equals(mime))){video=true;selected.add(i);}
+                else if(selected.size()==1&&"audio/mp4a-latm".equals(mime))selected.add(i);
+            }
+            if(!video)throw new IOException("No supported video track");
+            muxer=new MediaMuxer(target.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int[] index=new int[count];
+            int capacity=MIN_BUFFER;
+            for(int i=0;i<count;i++){
+                index[i]=-1;
+                if(!selected.contains(i))continue;
+                MediaFormat format=extractor.getTrackFormat(i);
+                if(!format.containsKey("csd-0"))throw new IOException("Codec data is missing");
+                if(format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))
+                    capacity=Math.max(capacity,format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
+                index[i]=muxer.addTrack(format);
+                extractor.selectTrack(i);
+            }
+            muxer.start();
+            ByteBuffer[] holder={ByteBuffer.allocate(Math.min(capacity,MAX_BUFFER))};
+            MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+            long written=0;
+            for(;;){
+                if(cancel.getAsBoolean())throw new IOException("Cancelled");
+                int track=extractor.getSampleTrackIndex();
+                if(track<0)break;
+                int size=readSample(extractor,holder);
+                int flags=extractor.getSampleFlags();
+                if((flags&MediaExtractor.SAMPLE_FLAG_ENCRYPTED)!=0)throw new IOException("Encrypted sample");
+                info.set(0,size,extractor.getSampleTime(),
+                    (flags&MediaExtractor.SAMPLE_FLAG_SYNC)!=0?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);
+                muxer.writeSampleData(index[track],holder[0],info);
+                written+=size;
+                if(written>MAX_BYTES)throw new IOException("Output size");
+                extractor.advance();
+            }
+            if(written==0)throw new IOException("No samples");
+            muxer.stop();
+            finished=true;
+        }catch(IllegalStateException|IllegalArgumentException e){
+            throw new IOException("Remux failed",e);
+        }finally{
+            extractor.release();
+            if(muxer!=null)muxer.release();
+            if(!finished&&!target.delete())target.deleteOnExit();
+        }
+    }
+
+    /** Re-reads the current sample into a larger buffer when the extractor reports the buffer is too small. */
+    private static int readSample(MediaExtractor extractor,ByteBuffer[] holder) throws IOException {
+        for(int attempt=0;;attempt++){
+            try{
+                int size=extractor.readSampleData(holder[0],0);
+                if(size>=0)return size;
+                throw new IllegalStateException("Sample buffer");
+            }catch(IllegalStateException|IllegalArgumentException e){
+                int capacity=holder[0].capacity();
+                if(attempt>=4||capacity*2L>MAX_BUFFER)throw new IOException("Sample buffer",e);
+                holder[0]=ByteBuffer.allocate(capacity*2);
+            }
+        }
+    }
+}

@@ -26,7 +26,7 @@ import org.json.JSONTokener;
 
 /** Local bookmarks and foreground gesture actions. No WebView bridge or network scraping. */
 final class BrowserActions {
-    interface Save { void confirm(URI url, String mime, boolean firstPartyGrant); }
+    interface Save { void confirm(URI url, String mime, boolean firstPartyGrant, String title); }
     static final String HLS_MIME="application/vnd.apple.mpegurl";
     private static final String BOOKMARKS = "pages";
     private static final int MAX_BOOKMARKS = 150;
@@ -96,10 +96,21 @@ final class BrowserActions {
             installed == view && view.isShown() && view.getWindowVisibility() == View.VISIBLE;
     }
 
-    private void inspectVideo(WebView view, Save save, float x, float y, long ticket) {
+    /** Long press at a point on the page: the element under the finger decides what is offered. */
+    void inspectVideo(WebView view, Save save, float x, float y, long ticket) {
+        if (!active(view) || view.getWidth() <= 0) return;
+        evaluate(view, save, BrowserActionPolicy.inspectScript(x / view.getWidth(), y / view.getWidth()), ticket);
+    }
+
+    /** Page-wide: the visible player and the definitions the page published for it. */
+    void inspectPage(WebView view, Save save) {
+        if (!active(view)) return;
+        evaluate(view, save, BrowserActionPolicy.inspectScript(-1f, -1f), gesture);
+    }
+
+    private void evaluate(WebView view, Save save, String script, long ticket) {
         String page = view.getUrl();
-        if (!active(view) || view.getWidth() <= 0 || Policy.https(page) == null) return;
-        String script = BrowserActionPolicy.inspectScript(x / view.getWidth(), y / view.getWidth());
+        if (!active(view) || Policy.https(page) == null || "null".equals(script)) return;
         view.evaluateJavascript("JSON.stringify(" + script + ")", value -> {
             if (!active(view) || ticket != gesture || !Objects.equals(page, view.getUrl()) ||
                 (videoMenu != null && videoMenu.isShowing())) return;
@@ -110,13 +121,14 @@ final class BrowserActions {
                 if (!(decoded instanceof String) || "null".equals(decoded)) return;
                 JSONObject result = new JSONObject((String) decoded);
                 if (!result.optBoolean("video")) return;
+                String pageTitle = BrowserActionPolicy.label(result.optString("title", null));
                 if(result.has("offline")){
                     URI endpoint=AuthorizedFile.sameOrigin(page,result.optString("offline",null));
                     if(endpoint==null){toast("网站配置的离线授权接口无效");return;}
                     videoMenu=new AlertDialog.Builder(activity).setTitle("保存到片库")
                         .setMessage("使用当前网站的登录状态申请离线授权。")
                         .setPositiveButton("继续",(d,i)->{
-                            if(active(view)&&Objects.equals(page,view.getUrl()))save.confirm(endpoint,null,true);
+                            if(active(view)&&Objects.equals(page,view.getUrl()))save.confirm(endpoint,null,true,pageTitle);
                         }).setNegativeButton("取消",null).show();
                     return;
                 }
@@ -135,7 +147,9 @@ final class BrowserActions {
                     String label = BrowserActionPolicy.label(item.optString("label"));
                     boolean current = item.optBoolean("current");
                     boolean hls=HLS_MIME.equals(mime);
-                    String title = hls ? "离线缓存 · HLS" : current ? "保存当前原文件" : "保存可用版本";
+                    // Quality leads the label; the container is secondary to the viewer.
+                    String title = hls ? "下载" + (label.isEmpty() ? "" : " · " + label) + (current ? " · 正在播放" : "")
+                        : current ? "保存当前原文件" : "保存可用版本";
                     if (!hls&&!label.isEmpty()) title += " · " + label;
                     if(!hls)title += " · " + ("video/webm".equals(mime) ? "WebM" : "MP4");
                     if (!hls&&!current && label.isEmpty()) title += " " + (sources.size() + 1);
@@ -144,17 +158,18 @@ final class BrowserActions {
                 if (sources.isEmpty()) {
                     videoMenu = new AlertDialog.Builder(activity)
                         .setTitle("未找到可保存的视频来源")
-                        .setMessage("支持网页公开提供的 HTTPS MP4、WebM 和部分无加密 HLS 点播。仅暴露 blob 地址、受保护或无法独立访问的来源不能保存。")
+                        .setMessage("支持网页公开提供的 HTTPS MP4、WebM 和无加密 HLS 点播（TS 或 fMP4 分段）。仅暴露 blob 地址、受保护或无法独立访问的来源不能保存。")
                         .setPositiveButton("知道了", null).show();
                     return;
                 }
                 List<Source> options = new ArrayList<>(sources.values());
                 String[] labels = new String[options.size()];
                 for (int i = 0; i < labels.length; i++) labels[i] = options.get(i).label;
-                videoMenu = new AlertDialog.Builder(activity).setTitle("保存视频 · 不转码")
+                boolean qualities = options.size() > 1;
+                videoMenu = new AlertDialog.Builder(activity).setTitle(qualities ? "保存视频 · 选择清晰度" : "保存视频")
                     .setItems(labels, (d, i) -> {
                         Source source = options.get(i);
-                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime, false);
+                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime, false, pageTitle);
                     })
                     .setNegativeButton("取消", null).show();
             } catch (JSONException ignored) {
@@ -162,7 +177,6 @@ final class BrowserActions {
             }
         });
     }
-
     boolean isFavorite(String rawUrl) {
         String url = BrowserActionPolicy.bookmarkUrl(rawUrl);
         return url != null && readBookmarks().containsKey(url);
@@ -328,24 +342,46 @@ final class BrowserActionPolicy {
         return n <= 80 ? safe : safe.substring(0, safe.offsetByCodePoints(0, 80));
     }
 
-    /** Coordinates are relative to the WebView width, then projected to the visual viewport. */
+    /** Coordinates are relative to the WebView width, then projected to the visual viewport.
+     * Negative coordinates request page-wide inspection: the visible player and the declared
+     * definitions are used without hit testing. */
     static String inspectScript(float horizontal, float vertical) {
-        if (!Float.isFinite(horizontal) || !Float.isFinite(vertical) ||
-            horizontal < 0 || horizontal > 1 || vertical < 0 || vertical > 20) return "null";
+        boolean page=horizontal<0&&vertical<0;
+        if (!page&&(Float.isNaN(horizontal)||Float.isNaN(vertical)||
+            horizontal < 0 || horizontal > 1 || vertical < 0 || vertical > 20)) return "null";
         return "(function(){'use strict';"
-            + "const vv=window.visualViewport,w=vv?vv.width:window.innerWidth;"
-            + "const x=" + horizontal + "*w+(vv?vv.offsetLeft:0),y=" + vertical + "*w+(vv?vv.offsetTop:0);"
-            + "const t=document.elementFromPoint(x,y);"
-            + "if(!t||t.closest('input,textarea,select,[contenteditable=true]'))return null;"
-            + "const anchor=t.closest('a[href]');"
-            + "let v=t.closest('video');"
+            + (page?"":"const vv=window.visualViewport,w=vv?vv.width:window.innerWidth;"
+            + "const x=" + horizontal + "*w+(vv?vv.offsetLeft:0),y=" + vertical + "*w+(vv?vv.offsetTop:0);")
+            + "const t=" + (page?"null":"document.elementFromPoint(x,y)") + ";"
+            + "if(t&&t.closest('input,textarea,select,[contenteditable=true]'))return null;"
+            + "const anchor=t?t.closest('a[href]'):null;"
+            + "let v=t?t.closest('video'):null;"
             + "if(!v&&anchor){const within=anchor.querySelectorAll('video');"
             + "if(within.length===1)v=within[0];}"
+            // Players overlay chrome on the element, so a press on the player area may miss it.
+            + "if(!v){const visible=Array.from(document.querySelectorAll('video')).filter(e=>{"
+            + "if(!(e.currentSrc||e.getAttribute('src')))return false;"
+            + "const r=e.getBoundingClientRect();return r.width>=160&&r.height>=90&&r.bottom>0&&r.top<window.innerHeight;});"
+            + "visible.sort((a,b)=>{const p=a.getBoundingClientRect(),q=b.getBoundingClientRect();"
+            + "return q.width*q.height-p.width*p.height;});v=visible[0]||null;}"
             + "let mediaLink=false;"
             + "if(anchor)try{mediaLink=/\\.(mp4|webm|m3u8)$/i.test(new URL(anchor.href).pathname)||"
             + "/^(video\\/(mp4|webm)|application\\/(vnd\\.apple\\.|x-)mpegurl)(;|$)/i.test(anchor.getAttribute('type')||'');}catch(e){};"
-            + "const hint=t.closest('[itemprop=video],[itemtype$=VideoObject],[data-video-id]');"
-            + "if(!v&&!mediaLink&&!hint)return null;"
+            + "const hint=t?t.closest('[itemprop=video],[itemtype$=VideoObject],[data-video-id]'):null;"
+            + "function height(item){const h=parseInt(item.height,10);if(h>=100)return h+'p';"
+            + "const q=String(item.quality==null?'':item.quality);return /^\\d{3,4}$/.test(q)?q+'p':'';}"
+            + "function path(url){try{return new URL(url).pathname;}catch(e){return '';}}"
+            // Player definitions the page already loaded for its own playback, e.g. flashvars_123.mediaDefinitions.
+            + "function definitions(){const list=[];try{for(const key of Object.keys(window)){"
+            + "if(!/^flashvars_\\d+$/i.test(key))continue;const defs=window[key]&&window[key].mediaDefinitions;"
+            + "if(!Array.isArray(defs))continue;for(const item of defs){if(!item||typeof item!=='object')continue;"
+            + "const url=typeof item.videoUrl==='string'?item.videoUrl:'',format=String(item.format||'').toLowerCase();"
+            + "if(!/^https:\\/\\//i.test(url))continue;"
+            + "if(format==='hls')list.push({url:url,mime:'application/vnd.apple.mpegurl',label:height(item),current:item.defaultQuality===true});"
+            + "else if(format==='mp4'&&/\\.mp4$/i.test(path(url)))list.push({url:url,mime:'video/mp4',label:height(item),current:item.defaultQuality===true});}}}"
+            + "catch(e){}list.sort((a,b)=>parseInt(b.label,10)-parseInt(a.label,10));return list;}"
+            + "const declared=definitions();"
+            + "if(!v&&!mediaLink&&!hint&&declared.length===0)return null;"
             + "if(v&&v.mediaKeys)return {video:true,sources:[]};"
             + "const offline=v?v.getAttribute('data-offline-endpoint'):null;"
             + "if(offline!==null)return {video:true,offline:String(offline||'').slice(0,8193)};"
@@ -362,6 +398,8 @@ final class BrowserActionPolicy {
             + "if(v.getAttribute('src'))add(v.src,v.getAttribute('type')||'',quality(v),false);"
             + "all.forEach(s=>add(s.src,s.type||'',quality(s),false));}"
             + "if(mediaLink)add(anchor.href,anchor.getAttribute('type')||'',quality(anchor),!v);"
-            + "return {video:true,sources:out};})()";
+            + "declared.forEach(d=>add(d.url,d.mime,d.label,d.current));"
+            + "const meta=document.querySelector('meta[property=\"og:title\"]');"
+            + "return {video:true,title:String((meta&&meta.content)||document.title||'').slice(0,300),sources:out};})()";
     }
 }

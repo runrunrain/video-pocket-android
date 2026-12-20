@@ -64,6 +64,11 @@ public final class MainActivity extends Activity {
     };
     private WebView web;
     private VideoView player;
+    private Button savePageButton;
+    /** Everything offered from the current page shares one trust path into the catalog. */
+    private final BrowserActions.Save pageSave=(url,mime,grant,title)->{
+        if(grant)proposeAuthorized(url);else proposeDownload(url,mime,web==null?null:web.getUrl(),title);
+    };
     private volatile boolean blockAds=true;
     private volatile String scope;
     private DownloadManager dm;
@@ -154,7 +159,7 @@ public final class MainActivity extends Activity {
         if(web!=null){web.onPause();detach(web);}
         if(player!=null){player.stopPlayback();player=null;}
         screen=page;root.removeAllViews();root.setBackgroundColor(BG);
-        historyAdapter=null;clearHistoryButton=null;displayedHistory=Collections.emptyList();
+        historyAdapter=null;clearHistoryButton=null;favoriteToggle=null;savePageButton=null;displayedHistory=Collections.emptyList();
         root.setFocusableInTouchMode(true);root.requestFocus();
         chrome=column();chrome.setPadding(dp(18),dp(7),dp(18),dp(7));
         LinearLayout bar=row();
@@ -170,6 +175,8 @@ public final class MainActivity extends Activity {
         if("browser".equals(page)){
             favoriteToggle=browserAction("☆","收藏当前网址",this::toggleCurrentFavorite);
             bar.addView(favoriteToggle);
+            savePageButton=action("保存视频",ACCENT,Color.TRANSPARENT,0,this::saveFromPage);
+            bar.addView(savePageButton);
             bar.addView(action("收藏",ACCENT,Color.TRANSPARENT,0,
                 ()->browserActions.showFavorites(this::loadSite,this::refreshBrowser)));
             bar.addView(action("历史",ACCENT,Color.TRANSPARENT,0,this::showHistory));
@@ -291,6 +298,10 @@ public final class MainActivity extends Activity {
         boolean saved=browserActions.isFavorite(url);
         favoriteToggle.setText(saved?"★":"☆");
         favoriteToggle.setContentDescription(saved?"取消收藏当前网址":"收藏当前网址");
+        if(savePageButton!=null){
+            savePageButton.setEnabled(scope!=null&&!loading);
+            savePageButton.setAlpha(savePageButton.isEnabled()?1f:0.4f);
+        }
     }
     private String favoritePageUrl(){
         if(web==null||loading||failedLoad)return null;
@@ -300,6 +311,12 @@ public final class MainActivity extends Activity {
     private void toggleCurrentFavorite(){
         String page=favoritePageUrl();
         if(page!=null)browserActions.toggleFavorite(page,web.getTitle(),this::refreshBrowser);
+    }
+    /** Lists every quality the page exposes for its player, regardless of what is playing now. */
+    private void saveFromPage(){
+        if(web==null||!"browser".equals(screen))return;
+        if(localSaveJob!=null){toast("已有本地保存任务正在进行");return;}
+        browserActions.inspectPage(web,pageSave);
     }
     private void updateCounter(){
         if(status!=null && "browser".equals(screen))status.setText(blockAds?
@@ -413,9 +430,7 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("SetJavaScriptEnabled") private void makeWeb(){
         web=new WebView(this);web.setBackgroundColor(BG);
-        browserActions.install(web,(url,mime,grant)->{
-            if(grant)proposeAuthorized(url);else proposeDownload(url,mime);
-        });
+        browserActions.install(web,pageSave);
         WebSettings ws=web.getSettings();
         ws.setJavaScriptEnabled(true);ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(false);ws.setAllowContentAccess(false);
@@ -516,7 +531,7 @@ public final class MainActivity extends Activity {
         });
         web.setDownloadListener((url,agent,disposition,mime,len)->{
             URI u=Policy.https(url);
-            proposeDownload(u,mime);
+            proposeDownload(u,mime,web==null?null:web.getUrl(),null);
         });
     }
     private final Runnable counterUpdate=this::updateCounter;
@@ -548,12 +563,12 @@ public final class MainActivity extends Activity {
         if(c!=null)c.onCustomViewHidden();
     }
 
-    private void proposeDownload(URI u,String mime){
+    private void proposeDownload(URI u,String mime,String pageUrl,String title){
         URI manifest=BrowserActionPolicy.playlist(u==null?null:u.toString(),mime);
-        if(manifest!=null){offerHls(manifest);return;}
+        if(manifest!=null){offerHls(manifest,pageUrl,title);return;}
         if(!Policy.isDirectVideo(u,mime)){toast("此链接不是可直接保存的视频");return;}
         chooseCategory("保存授权视频","文件来源："+u.getHost()+"\n清晰度由源文件决定。只保存你有权下载的视频。",
-            currentSaveCategory(),"保存",category->enqueue(u,mime,category));
+            currentSaveCategory(),"保存",category->enqueue(u,mime,pageUrl,category));
     }
     private boolean requestingAuthorization;
     private void cancelPendingAuthorization(){
@@ -611,28 +626,27 @@ public final class MainActivity extends Activity {
             ui.post(()->{if(finishLocalSave(job))toast(ok?"站点授权视频已保存":job.get()?"已取消保存":"保存失败，可能是授权过期、网络错误或媒体格式不支持");});
         });
     }
-    private void offerHls(URI manifest){
+    private void offerHls(URI manifest,String pageUrl,String title){
         if(localSaveJob!=null){toast("已有缓存任务正在进行");return;}
-        new AlertDialog.Builder(this).setTitle("离线缓存网页视频")
-            .setMessage("来源："+manifest.getHost()+"\n只缓存你有权保存的无加密点播。不使用网页登录信息。")
-            .setNegativeButton("取消",null).setPositiveButton("查看可用清晰度",(d,w)->inspectHls(manifest)).show();
+        inspectHls(manifest,pageUrl,title);
     }
-    private void inspectHls(URI manifest){
+    private void inspectHls(URI manifest,String pageUrl,String title){
         if(localSaveJob!=null)return;
         AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(-1);
         toast("正在读取视频清单");if("offline".equals(screen))showOffline();
         worker.execute(()->{
             try{
-                String text=HlsCache.playlist(manifest,job::get);
+                String text=HlsCache.playlist(manifest,pageUrl,job::get);
                 List<ClearHls.Variant> variants=ClearHls.variants(manifest,text);
                 ClearHls.Plan direct=variants.isEmpty()?ClearHls.media(manifest,text):null;
                 ui.post(()->{
                     if(!finishLocalSave(job)||job.get())return;
-                    if(direct!=null){chooseHlsCategory(manifest,direct,"源清晰度");return;}
+                    if(direct!=null){chooseHlsCategory(manifest,direct,"源清晰度",0,pageUrl,title);return;}
+                    if(variants.size()==1){inspectVariant(variants.get(0),pageUrl,title);return;}
                     String[] labels=new String[variants.size()];
                     for(int i=0;i<labels.length;i++)labels[i]=variants.get(i).label;
                     new AlertDialog.Builder(this).setTitle("选择源站提供的清晰度")
-                        .setItems(labels,(d,i)->chooseHlsCategory(variants.get(i).uri,null,labels[i]))
+                        .setItems(labels,(d,i)->inspectVariant(variants.get(i),pageUrl,title))
                         .setNegativeButton("取消",null).show();
                 });
             }catch(IOException|RuntimeException ignored){
@@ -640,37 +654,76 @@ public final class MainActivity extends Activity {
             }
         });
     }
-    private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality){
-        chooseCategory("缓存 · "+quality,"保存为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。",
-            currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category));
+    /** Reads the chosen quality's media playlist so the confirmation can state its length and size. */
+    private void inspectVariant(ClearHls.Variant variant,String pageUrl,String title){
+        if(localSaveJob!=null){toast("已有缓存任务正在进行");return;}
+        AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(-1);
+        if("offline".equals(screen))showOffline();
+        worker.execute(()->{
+            try{
+                ClearHls.Plan plan=ClearHls.media(variant.uri,HlsCache.playlist(variant.uri,pageUrl,job::get));
+                ui.post(()->{
+                    if(!finishLocalSave(job)||job.get())return;
+                    chooseHlsCategory(variant.uri,plan,variant.label,variant.bandwidth,pageUrl,title);
+                });
+            }catch(IOException|RuntimeException ignored){
+                ui.post(()->{if(finishLocalSave(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
+            }
+        });
     }
-    private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category){
+    private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality,long bitrate,String pageUrl,String title){
+        boolean ts=ClearHls.TS.equals(plan.container);
+        chooseCategory("缓存 · "+quality,estimate(plan.durationSeconds,bitrate)+(ts?
+            "将无损封装为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。":
+            "保存为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。"),
+            currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category,pageUrl,title));
+    }
+    /** Bitrate × duration is only an estimate; playlists carry no byte sizes. */
+    private String estimate(double seconds,long bitrate){
+        if(seconds<=0)return "";
+        String line="时长 "+time((int)(seconds*1000));
+        return bitrate>0?line+" · 预估约 "+size((long)(bitrate*seconds/8))+"\n":line+"\n";
+    }
+    private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title){
         if(localSaveJob!=null){toast("已有缓存任务正在进行");return;}
         AtomicBoolean job=new AtomicBoolean();localSaveJob=job;localSaveProgress.set(0);
         toast("正在缓存，可在片库查看");if("offline".equals(screen))showOffline();
         File dir=getFilesDir(), cacheDir=getCacheDir();
         worker.execute(()->{
-            File temp=null,output=null;
+            File temp=null,mp4=null,output=null;
             boolean saved=false;
             try{
-                ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,job::get));
+                ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,pageUrl,job::get));
                 temp=File.createTempFile("hls-cache-", ".part",cacheDir);
-                HlsCache.download(chosen,temp,job::get,localSaveProgress::set);
+                HlsCache.download(chosen,temp,pageUrl,job::get,localSaveProgress::set);
+                localSaveProgress.set(101);
                 validateClearVideo(temp,job);
                 if(!job.get()){
-                    output=new File(dir,"hls-"+UUID.randomUUID()+".mp4");
-                    if(!temp.renameTo(output))throw new IOException("Move");
+                    if(ClearHls.TS.equals(chosen.container)){
+                        mp4=File.createTempFile("hls-remux-", ".part",cacheDir);
+                        try{TsRemux.toMp4(temp,mp4,job::get);validateClearVideo(mp4,job);}
+                        catch(IOException|RuntimeException ex){
+                            mp4.delete();mp4=null;
+                            // A cancelled remux is not a remux failure: never keep a stream the user stopped.
+                            if(job.get())throw new IOException("Cancelled");
+                        }
+                    }
+                    boolean remuxed=mp4!=null;
+                    output=new File(dir,"hls-"+UUID.randomUUID()+(remuxed?".mp4":".ts"));
+                    if(!(remuxed?mp4:temp).renameTo(output))throw new IOException("Move");
                     String key="hls:"+output.getName();
-                    catalog.move(key,category);catalog.renameVideo(key,"网页视频 · "+quality);
+                    catalog.move(key,category);
+                    catalog.renameVideo(key,title==null||title.isEmpty()?"网页视频 · "+quality:title);
                     saved=true;
                 }
             }catch(IOException|RuntimeException ignored){}
             finally{
                 if(temp!=null&&temp.exists())temp.delete();
+                if(mp4!=null&&mp4.exists())mp4.delete();
                 if(!saved&&output!=null&&output.exists())output.delete();
             }
-            final boolean ok=saved;
-            ui.post(()->{if(finishLocalSave(job))toast(ok?"已缓存到片库":job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
+            final boolean ok=saved, transport=output!=null&&output.getName().endsWith(".ts");
+            ui.post(()->{if(finishLocalSave(job))toast(ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
         });
     }
     private boolean finishLocalSave(AtomicBoolean job){
@@ -691,6 +744,9 @@ public final class MainActivity extends Activity {
                 if(Arrays.asList("video/avc","video/hevc","video/x-vnd.on2.vp8","video/x-vnd.on2.vp9","video/av01").contains(mime)){
                     video=true;media.selectTrack(i);
                 }else if(Arrays.asList("audio/mp4a-latm","audio/opus","audio/vorbis").contains(mime))media.selectTrack(i);
+                // Timed metadata (application/*, e.g. application/id3) and text tracks ride along in
+                // transport streams; they are never saved and must not fail the video.
+                else if(mime==null||mime.startsWith("application/")||mime.startsWith("text/"))continue;
                 else throw new IOException("Unsupported track");
             }
             if(!video)throw new IOException("Missing video");
@@ -800,13 +856,15 @@ public final class MainActivity extends Activity {
                 if(!Policy.isDirectVideo(u,null)&&BrowserActionPolicy.playlist(input.getText().toString(),null)==null){
                     toast("请使用有效的 MP4、WebM 或 HLS 清单地址");return;
                 }
-                proposeDownload(u,null);
+                proposeDownload(u,null,null,null);
             }).show();
     }
-    private void enqueue(URI u,String mime,String category){
+    private void enqueue(URI u,String mime,String pageUrl,String category){
         String name=Policy.safeName(u,mime);
         try{
             DownloadManager.Request req=new DownloadManager.Request(Uri.parse(u.toString()));
+            String referer=HlsCache.refererOrigin(pageUrl);
+            if(referer!=null)req.addRequestHeader("Referer",referer);
             req.setTitle(name).setDescription("视频口袋 • 授权视频")
                 .setMimeType(name.endsWith(".webm")?"video/webm":"video/mp4")
                 .setAllowedOverRoaming(false)
@@ -858,8 +916,8 @@ public final class MainActivity extends Activity {
         if(localSaveJob!=null){
             boolean cancelled=localSaveJob.get();
             int progress=localSaveProgress.get();
-            String status=cancelled?"正在取消…":progress==-2?"正在请求网站离线授权…":progress<0?"正在读取视频清单…":progress>=100?
-                "正在检查离线文件…":"正在缓存网页视频 · "+progress+"%";
+            String status=cancelled?"正在取消…":progress==-2?"正在请求网站离线授权…":progress<0?"正在读取视频清单…":progress>=101?
+                "正在封装为 MP4 文件…":progress>=100?"正在检查离线文件…":"正在缓存网页视频 · "+progress+"%";
             LinearLayout job=card();
             add(job,label(status,14,FG));
             if(!cancelled)add(job,action("取消",MUTE,CARD,0,()->{
@@ -870,7 +928,7 @@ public final class MainActivity extends Activity {
             }));
             add(list,job);any=true;pending=true;
         }
-        File[] cached=getFilesDir().listFiles((d,n)->n.matches("(hls-[0-9a-f-]{36}\\.mp4|offline-[0-9a-f-]{36}\\.(mp4|webm))"));
+        File[] cached=getFilesDir().listFiles((d,n)->n.matches("(hls-[0-9a-f-]{36}\\.(mp4|ts)|offline-[0-9a-f-]{36}\\.(mp4|webm))"));
         if(cached!=null){
             Arrays.sort(cached,Comparator.comparingLong(File::lastModified).reversed());
             for(File file:cached){

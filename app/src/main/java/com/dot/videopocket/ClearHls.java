@@ -7,10 +7,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Deliberately narrow RFC 8216 reader for an already exposed, clear, same-origin
- * fMP4 VOD with one initialization file and a complete single rendition.
+ * Deliberately narrow RFC 8216 reader for an already exposed, clear, complete VOD.
+ * Two containers are supported: fMP4 with one initialization file, and MPEG-TS
+ * segments that concatenate into one continuous transport stream. Both must be
+ * unencrypted, finished (#EXT-X-ENDLIST) and free of discontinuities.
  */
 final class ClearHls {
+    static final String FMP4="fmp4", TS="ts";
     static final int MAX_MANIFEST_BYTES=512*1024;
     static final int MAX_SEGMENTS=4096;
     private static final int MAX_VARIANTS=24;
@@ -19,22 +22,31 @@ final class ClearHls {
     private static final Pattern DECIMAL=Pattern.compile("[0-9]{1,10}(?:\\.[0-9]{1,10})?");
     private static final Pattern RESOLUTION=Pattern.compile("([1-9][0-9]{0,4})x([1-9][0-9]{0,4})");
     private static final Set<String> VARIANT_ATTRIBUTES=new HashSet<>(Arrays.asList(
-        "BANDWIDTH","AVERAGE-BANDWIDTH","CODECS","RESOLUTION","FRAME-RATE","HDCP-LEVEL","CLOSED-CAPTIONS"
+        "BANDWIDTH","AVERAGE-BANDWIDTH","CODECS","RESOLUTION","FRAME-RATE","HDCP-LEVEL","CLOSED-CAPTIONS",
+        "PROGRAM-ID","SCORE","VIDEO-RANGE"
     ));
+    private static final Set<String> VIDEO_RANGES=new HashSet<>(Arrays.asList("SDR","PQ","HLG"));
 
     private ClearHls(){}
 
     static final class Variant {
         final URI uri;
         final String label;
-        Variant(URI uri,String label){this.uri=uri;this.label=label;}
+        /** Peak bits per second declared by the master playlist. */
+        final long bandwidth;
+        Variant(URI uri,String label,long bandwidth){this.uri=uri;this.label=label;this.bandwidth=bandwidth;}
     }
 
     static final class Plan {
+        /** Initialization file for fMP4, null for MPEG-TS. */
         final URI initialization;
+        /** Either {@link #FMP4} or {@link #TS}. */
+        final String container;
+        /** Sum of the segment durations in seconds. */
+        final double durationSeconds;
         final List<URI> segments;
-        Plan(URI initialization,List<URI> segments){
-            this.initialization=initialization;
+        Plan(URI initialization,String container,double durationSeconds,List<URI> segments){
+            this.initialization=initialization;this.container=container;this.durationSeconds=durationSeconds;
             this.segments=Collections.unmodifiableList(new ArrayList<>(segments));
         }
     }
@@ -46,6 +58,7 @@ final class ClearHls {
             ||"application/vnd.apple.mpegurl".equals(type)||"application/x-mpegurl".equals(type);
     }
 
+    /** Resolves a playlist reference. Segments and variants may live on another public HTTPS host. */
     static URI reference(URI base,String raw) throws IOException {
         if(!isAllowed(base)||raw==null||raw.isEmpty()||raw.length()>8192||!raw.equals(raw.trim()))
             throw unsupported("Invalid playlist reference");
@@ -60,8 +73,8 @@ final class ClearHls {
         }catch(IllegalArgumentException e){
             throw unsupported("Invalid playlist reference");
         }
-        if(!isAllowed(resolved)||!base.getHost().equalsIgnoreCase(resolved.getHost()))
-            throw unsupported("Playlist reference must stay on the same HTTPS origin");
+        if(!isAllowed(resolved))
+            throw unsupported("Playlist reference must be a public HTTPS URL");
         return resolved;
     }
 
@@ -73,20 +86,21 @@ final class ClearHls {
         List<Variant> result=new ArrayList<>();
         Set<URI> seen=new HashSet<>();
         Set<String> tags=new HashSet<>();
-        String pending=null;
+        Variant pending=null;
         for(String line:rows){
             if(pending!=null){
                 if(line.startsWith("#"))throw unsupported("Variant URI is missing");
                 URI next=reference(uri,line);
                 if(uri.equals(next)||!seen.add(next)||result.size()==MAX_VARIANTS)
                     throw unsupported("Repeated or excessive variant URIs");
-                result.add(new Variant(next,pending));
+                result.add(new Variant(next,pending.label,pending.bandwidth));
                 pending=null;
                 continue;
             }
-            if(line.startsWith("#EXT-X-STREAM-INF:"))
-                pending=quality(attributes(value(line)));
-            else if(line.startsWith("#EXT-X-VERSION:")){
+            if(line.startsWith("#EXT-X-STREAM-INF:")){
+                Map<String,String> data=attributes(value(line));
+                pending=new Variant(null,quality(data),Long.parseLong(data.get("BANDWIDTH")));
+            }else if(line.startsWith("#EXT-X-VERSION:")){
                 unique(tags,"version");
                 parseInteger(value(line),1,99);
             }else if(line.equals("#EXT-X-INDEPENDENT-SEGMENTS"))unique(tags,"independent");
@@ -104,7 +118,7 @@ final class ClearHls {
         URI init=null;
         boolean end=false;
         int target=0,version=0;
-        double duration=0;
+        double duration=0,total=0;
         Set<String> tags=new HashSet<>();
         List<URI> segments=new ArrayList<>();
         Set<URI> seen=new HashSet<>();
@@ -116,24 +130,29 @@ final class ClearHls {
                 if(segments.size()==MAX_SEGMENTS||!seen.add(segment)||segment.equals(init)||segment.equals(uri))
                     throw unsupported("Repeated or excessive segment URIs");
                 segments.add(segment);
+                total+=duration;
                 duration=0;
                 continue;
             }
             if(line.equals("#EXT-X-ENDLIST"))end=true;
             else if(line.startsWith("#EXT-X-VERSION:")){
                 unique(tags,"version");
-                version=(int)parseInteger(value(line),1,99);
+                version=(int)parseInteger(value(line),1,7);
             }else if(line.equals("#EXT-X-INDEPENDENT-SEGMENTS"))unique(tags,"independent");
             else if(line.startsWith("#EXT-X-TARGETDURATION:")){
                 unique(tags,"target duration");
                 target=(int)parseInteger(value(line),1,86400);
             }else if(line.startsWith("#EXT-X-MEDIA-SEQUENCE:")){
+                // The first segment's number; completeness comes from #EXT-X-ENDLIST below.
                 unique(tags,"media sequence");
-                if(!segments.isEmpty()||parseInteger(value(line),0,Long.MAX_VALUE)!=0)
-                    throw unsupported("Partial media sequence");
+                parseInteger(value(line),0,Long.MAX_VALUE);
             }else if(line.startsWith("#EXT-X-PLAYLIST-TYPE:")){
                 unique(tags,"playlist type");
                 if(!value(line).equals("VOD"))throw unsupported("Only VOD is supported");
+            }else if(line.startsWith("#EXT-X-ALLOW-CACHE:")){
+                unique(tags,"allow cache");
+                String flag=value(line);
+                if(!flag.equals("YES")&&!flag.equals("NO"))throw unsupported("Invalid cache flag");
             }else if(line.startsWith("#EXT-X-MAP:")){
                 Map<String,String> map=attributes(value(line));
                 if(init!=null||!segments.isEmpty()||map.size()!=1||!map.containsKey("URI"))
@@ -141,18 +160,22 @@ final class ClearHls {
                 init=reference(uri,unquote(map.get("URI")));
                 if(init.equals(uri))throw unsupported("Invalid initialization file");
             }else if(line.startsWith("#EXTINF:")){
-                if(init==null||target==0)throw unsupported("Missing initialization file or target duration");
+                if(target==0)throw unsupported("Missing target duration");
                 String payload=value(line);
                 int comma=payload.indexOf(',');
                 if(comma<1)throw unsupported("Malformed segment duration");
-                String number=payload.substring(0,comma);
-                duration=positiveDecimal(number);
+                duration=positiveDecimal(payload.substring(0,comma));
                 if(Math.round(duration)>target)throw unsupported("Segment exceeds target duration");
             }else throw unsupported("Unsupported media playlist");
         }
-        if(!end||init==null||segments.isEmpty()||duration>0||version<6)
-            throw unsupported("Expected a complete fMP4 VOD playlist");
-        return new Plan(init,segments);
+        if(!end||segments.isEmpty()||duration>0)
+            throw unsupported("Expected a complete VOD playlist");
+        if(init==null){
+            if(version>5)throw unsupported("MPEG-TS requires protocol level 5 or lower");
+            return new Plan(null,TS,total,segments);
+        }
+        if(version<6)throw unsupported("Expected the fMP4 protocol level");
+        return new Plan(init,FMP4,total,segments);
     }
 
     private static boolean isAllowed(URI uri){
@@ -188,6 +211,10 @@ final class ClearHls {
             throw unsupported("Alternate captions are not supported");
         if(data.containsKey("HDCP-LEVEL")&&!"NONE".equals(data.get("HDCP-LEVEL")))
             throw unsupported("Protected variant");
+        if(data.containsKey("VIDEO-RANGE")&&!VIDEO_RANGES.contains(data.get("VIDEO-RANGE")))
+            throw unsupported("Unknown video range");
+        if(data.containsKey("PROGRAM-ID"))parseInteger(data.get("PROGRAM-ID"),1,Long.MAX_VALUE);
+        if(data.containsKey("SCORE"))nonNegativeDecimal(data.get("SCORE"));
         long bandwidth=parseInteger(data.get("BANDWIDTH"),1,Long.MAX_VALUE);
         if(data.containsKey("AVERAGE-BANDWIDTH"))
             parseInteger(data.get("AVERAGE-BANDWIDTH"),1,bandwidth);
@@ -235,10 +262,15 @@ final class ClearHls {
     }
 
     private static double positiveDecimal(String raw) throws IOException {
-        if(DECIMAL.matcher(raw).matches()){
+        if(raw!=null&&DECIMAL.matcher(raw).matches()){
             double number=Double.parseDouble(raw);
             if(number>0)return number;
         }
+        throw unsupported("Invalid playlist decimal");
+    }
+
+    private static double nonNegativeDecimal(String raw) throws IOException {
+        if(raw!=null&&DECIMAL.matcher(raw).matches())return Double.parseDouble(raw);
         throw unsupported("Invalid playlist decimal");
     }
 

@@ -1,35 +1,81 @@
 # 视频口袋 · VideoPocket
 
-Android 10+ 的轻量网站浏览和视频离线播放器。界面借鉴 macOS 的留白、分组、层次和克制用色，在手机上用底部切换栏连接「浏览」「片库」「设置」。项目不附带任何第三方网站内容。
+Android 10+ 应用，公司网站的安卓客户端之一。核心用途：把只提供在线观看的视频站点上的视频保存为本地文件，断网后仍能在应用内播放。除内置的三段测试样片外，不附带任何第三方内容，也不内置任何站点。
 
-## 使用
+## 功能
 
-- **浏览**：输入 HTTPS 网址。可后退、前进、重载、切换已知广告域名过滤；加载状态和拦截计数会显示在浏览页。它不保证拦截第一方或剪进视频的广告，站外跳转、弹窗和第三方 Cookie 受限。
-- **网页长按保存**：在页面内长按视频画面、可识别的直链或公开下载链接。若页面提供可直接保存的 HTTPS MP4/WebM，可选网页暴露的原文件或备选来源，再指定分类；不会重新编码。网页明确提供公开 HLS 清单时，也可尝试下面的离线缓存。跨域内嵌播放器和受保护来源不提取。不会传递网页的登录 Cookie。已有明确下载按钮的页面也可直接使用。
-- **HLS 离线缓存（开发中）**：长按网页明确提供的 HLS 来源，或在片库输入公开的 HTTPS `.m3u8`，按清单实际提供的档位选择，确认分类后缓存到本地 MP4（不重新编码，不是源站原文件）。目前只支持同源、未加密、完整点播的 fMP4，音视频须在同一条流；单文件上限 512 MiB。直播、TS、分离音轨、需要登录或只提供 blob 的播放器不支持。
-- **网站授权离线（开发版）**：网站可为自己的视频配置离线授权接口，无需增加网页下载按钮。长按视频后，应用使用当前网页的登录状态向同源服务申请，获准后将原 MP4 或 WebM 保存到应用私有目录。网站接入见 [第一方离线接口](docs/first-party-offline.md)。
-- **浏览历史**：在浏览页点右上角「历史」，查看最近访问的 200 个不同网址，点条目可重新打开；可单条移除或清空。历史仅保存在本机，不影响收藏、登录状态或片库。功能启用前的访问无法补录。
-- **收藏**：浏览时用右上角星标收藏当前地址。「收藏」可打开、改名或移除；收藏留在设备内。
-- **片库**：自定义分类支持新建、改名、筛选和删除；删除分类只把视频移到「未分类」，不会删除文件。视频支持播放、改名、换分类和删除。保存 360p、720p 或 1080p 内置测试样片，并断网播放；也可以添加有权保存的公开 HTTPS MP4/WebM 直链。真实画质由网站提供的文件决定，不自动抓取播放地址、不绕过登录、付费、年龄或 DRM 限制。文件存在应用自己的本地目录，卸载会删除。
-- **设置与更新**：打开应用时最多每 24 小时检查一次，也能手动检查。发现新版本时先征求确认再下载，随后 Android 系统界面确认安装；应用不会静默安装。网络失败不阻止浏览或本地播放。
-- **从 0.1.0 迁移**：0.1.0 是用临时密钥签名的内部原型。从首个公开版 0.2.1 起使用独立应用 ID 和长期发布签名，因此会并排安装，不会覆盖旧版、迁移旧下载或要求先卸载。
+### 浏览
 
-## 公共分发源
+- 地址栏只接受 HTTPS。后退、前进、重载；顶层跳转限制在当前站点内，站外跳转和弹窗不自动打开，地址栏可主动打开。
+- 可开关的已知广告域名拦截，计数显示在浏览页。它不拦截第一方广告，也不处理剪进视频里的广告。
+- 浏览历史保留最近访问的 200 个不同网址，可单条移除或清空；星标收藏最多 150 个网址，可改名。两者只保存在本机。
 
-[GitHub Releases](https://github.com/runrunrain/video-pocket-android/releases/latest) 是唯一内置更新源。建议首次安装从该页下载稳定版本 APK。更新器检查版本号、APK 大小与 SHA-256、应用 ID，并核对已安装应用的签名证书；仅接受同证书且 Android 版本号更高的 APK。GitHub 上的校验值用于发现传输或打包错误，不替代 Android 签名校验。
+### 保存视频
 
-## 开发与发布
+浏览页工具栏的「保存视频」按钮或长按播放器，列出页面为自身播放器公开的全部来源：`<video>` 的地址与 `<source>`、可识别的 MP4/WebM 直链、页面发布的播放定义（如 `flashvars_<id>.mediaDefinitions`），以及网页声明的第一方离线接口。同一地址去重；正在播放的档位会标出。
 
-在 Android Studio 打开本目录，使用 JDK 17、Android SDK 35 和 Gradle 8.9，或运行 `gradle :app:assembleDebug`。调试签名包只适合内部开发，不能覆盖发布签名包。
+选择档位后确认框显示来源、时长和按码率估算的体积，再选分类开始。保存期间片库显示进度，可取消；取消或失败不留下半成品。文件以页面标题命名，可改名、移动分类、删除。
 
-发布构建以 `release.properties` 为准；提交后推送与版本名相符的稳定标签，例如 `v0.3.0`。GitHub Actions 编译、执行规则测试、验证签名，再发布同一份 APK 和它的 `update.json`。签名材料仅用专用仓库 Secrets 传入，不能提交到公开仓库。每次升级都应增加 `versionCode`；不要修改或重传已经发布的同版本 APK。签名密钥遗失将使已安装的发布版无法原位升级。
+| 来源 | 处理方式 | 条件 |
+|---|---|---|
+| HTTPS MP4/WebM 直链 | 系统 DownloadManager 后台下载，带页面 origin 作 Referer | 网页公开暴露的地址 |
+| 无加密 HLS 点播，MPEG-TS 分段 | 原生下载全部分段，校验 188/192/204 字节同步后拼接，再用 `MediaExtractor` + `MediaMuxer` 无损封装为 MP4；封装失败时保留 `.ts` | 完整 VOD（`#EXT-X-ENDLIST`），分段可来自页面公开的 CDN |
+| 无加密 HLS 点播，fMP4 分段 | 校验 box 结构后直接拼接 | 单一初始化段，音视频同流 |
+| 站点授权离线接口 | 用网页登录态向同源接口申请短时许可，原生兑换文件 | 站点按 [docs/first-party-offline.md](docs/first-party-offline.md) 接入 |
 
-也可用 SDK Build Tools 35.0.0、JDK 和 Node.js 18+ 在本机构建：
+不重新编码，保存的不是源站原始文件而是清单分段的拼接或封装结果。单个视频上限 512 MiB，整体下载时限 1 小时，单段上限 32 MiB。
+
+**不支持**：任何加密清单（`#EXT-X-KEY`）、直播或滑动窗口、`#EXT-X-DISCONTINUITY`、字节范围、独立音轨或字幕渲染组、只提供 `blob:` 地址的播放器、受 EME 保护的播放器，以及需要登录、付费、年龄验证或 DRM 的来源。应用不读取 WebView 的 Cookie，HLS 与授权下载不跟随重定向，也不绕过上述限制。
+
+### 片库
+
+- 自定义分类：新建、改名、筛选、删除；删除分类只把视频移到未分类，不删文件。
+- 本地播放：进度拖动、前后 10 秒、全屏。文件保存在应用私有目录，卸载即删除。
+- 内置 360p/720p/1080p 三段测试样片，可离线保存用于验证播放链路；也可手动输入有权保存的公开 HTTPS MP4/WebM 直链或 `.m3u8`。
+
+### 更新
+
+应用内更新以 [GitHub Releases](https://github.com/runrunrain/video-pocket-android/releases/latest) 的最新稳定版为唯一来源，启动时最多每 24 小时检查一次，也可手动检查。发现新版本先确认再下载，校验版本号、应用 ID、大小、SHA-256 和签名证书与已安装应用一致后，交由 Android 系统界面确认安装。网络失败不影响浏览和本地播放。
+
+## 代码结构
+
+单个 Gradle 模块 `app`，包名 `com.dot.videopocket`，纯 Java 8 源码，不依赖任何第三方库或 AndroidX，发布包直接用 `javac` + `d8` + `aapt2` 构建。
+
+| 类 | 职责 |
+|---|---|
+| `MainActivity` | 全部界面：浏览、历史、片库、设置、播放；保存任务的调度与状态 |
+| `BrowserActions` / `BrowserActionPolicy` | 长按与页面级发现脚本、来源与书签的信任规则；脚本由 `BrowserActionsTest` 输出后在 Node 里跑夹具 |
+| `ClearHls` | RFC 8216 子集解析器：master 变体与 media 清单，未知标签或属性即拒绝 |
+| `HlsCache` | 原生 HTTPS 下载：清单与分段，Referer、同步校验、预算与时限 |
+| `TsRemux` | TS → MP4 无损封装 |
+| `AuthorizedFile` / `OfflineAuthorization` / `OfflinePageProtocol` | 第一方授权离线的页面握手与文件兑换 |
+| `Policy` | HTTPS 地址、站点范围、广告域名、直链判定 |
+| `VideoCatalog` / `BrowserHistory` | 片库元数据、浏览历史（`SharedPreferences`） |
+| `AppUpdater` / `UpdatePolicy` / `UpdateFileProvider` | 更新检查、校验与安装 |
+
+## 开发
+
+需要 JDK 17+、Android SDK Platform 35 与 Build-Tools 35.0.0、Node.js 18+。可用 Android Studio 打开，或：
+
 ```sh
-export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
-export BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-export KEYSTORE=/private/path/to/release.p12
-# 将 KEYSTORE_PASSWORD 从可信的私有凭据存储注入环境。
-tools/build.sh
+export JAVA_HOME=/path/to/jdk
+export ANDROID_HOME=/path/to/android-sdk
+tools/dev-check.sh   # 编译生产代码与全部测试，运行所有单元和夹具测试
+tools/dev-apk.sh     # 用本机调试密钥签名的 QA 包，输出到 build/qa/，仅供内部测试
 ```
-内置样片由 `tools/make-samples.sh` 生成。更新元数据由 `tools/release_metadata.py` 从已签名 APK 生成。
+
+`dev-check.sh` 和 `dev-apk.sh` 在 WSL 下可直接使用 Windows 侧的 JDK 和 SDK（`JAVA_HOME` 指向 `/mnt/c/...` 即可）。
+
+测试在 `tests/`：Java 单元测试直接以 `android.jar` 为引导类路径运行，不启动模拟器；浏览器行为由 `BrowserActionsTest --emit-script` 输出真实脚本后交给 Node 夹具（`browser-gesture.test.js`、`page-player-fixture.test.js`、`offline-grant.test.js`）；`first-party-fixture.test.js` 启动本地 HTTP 服务验证授权握手。真机验收步骤见 [tests/manual-qa.md](tests/manual-qa.md)。
+
+## 发布
+
+版本以 `release.properties` 为准。每次发布同时递增 `versionCode` 和 `versionName`，提交后推送与版本名一致的稳定标签（如 `v0.3.1`）。GitHub Actions 会校验标签与版本一致，编译并执行全部测试，用仓库 Secrets 中的发布密钥签名，核对签名证书摘要，再把同一份 APK 与 `update.json` 发布为 GitHub Release。
+
+签名材料只存在于仓库 Secrets，不进入代码；已发布的版本不得修改或重传同版本 APK；调试签名的 QA 包不能作为发布件。签名密钥遗失会使已安装的发布版无法原位升级。发布验收见 [tests/release_qa.md](tests/release_qa.md)。
+
+## 已知限制
+
+- 部分站点向播放器公开的 MP4 定义指向返回 JSON 的解析接口而非以 `.mp4` 结尾的文件，当前不列出，这类站点只能走 HLS。
+- 分段封装依赖 Android 10 起平台封装器对 B 帧的支持；个别设备若封装失败会得到 `.ts` 文件。
+- 部分 CDN 按 TLS 指纹拒绝非浏览器客户端的握手，真机验收时需确认目标站可用，详见 [docs/hls-ts-remux.md](docs/hls-ts-remux.md)。

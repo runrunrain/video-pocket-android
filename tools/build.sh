@@ -23,6 +23,8 @@ if [[ -n "${ECJ_JAR:-}" ]]; then compiler=(java -jar "$ECJ_JAR" -source 8 -targe
 test_cp="$work/tests:$work/classes:$ANDROID_JAR"
 for f in tests/*Test.java; do java -cp "$test_cp" "com.dot.videopocket.$(basename "$f" .java)"; done
 java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-script | node tests/browser-gesture.test.js
+java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-script | node tests/page-player-fixture.test.js
+java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-page-script | node tests/page-player-fixture.test.js
 java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-offline-script | node tests/offline-grant.test.js
 node tests/first-party-fixture.test.js
 "$bt/d8" --min-api 29 --lib "$ANDROID_JAR" --output "$work/dex" "$work"/classes/com/dot/videopocket/*.class

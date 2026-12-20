@@ -14,6 +14,10 @@ public final class BrowserActionsTest {
             System.out.print(BrowserActionPolicy.inspectScript(0.25f, 0.5f));
             return;
         }
+        if (args.length == 1 && "--emit-page-script".equals(args[0])) {
+            System.out.print(BrowserActionPolicy.inspectScript(-1f, -1f));
+            return;
+        }
         URL("https://example.org/", "HTTPS://EXAMPLE.ORG:443");
         URL("https://example.org/a%2Fb?q=%2f#tab", "HTTPS://EXAMPLE.ORG:443/a%2Fb?q=%2f#tab");
         URL("https://example.org/collection?item=123", "https://example.org/collection?item=123");
@@ -60,10 +64,18 @@ public final class BrowserActionsTest {
         eq("null", BrowserActionPolicy.inspectScript(Float.NaN, 0.2f));
         eq("null", BrowserActionPolicy.inspectScript(1.2f, 0.2f));
         eq("null", BrowserActionPolicy.inspectScript(0.5f, -0.1f));
+        eq("null", BrowserActionPolicy.inspectScript(-0.5f, 0.5f));
+        eq("null", BrowserActionPolicy.inspectScript(Float.NEGATIVE_INFINITY, 0.5f));
+        String page = BrowserActionPolicy.inspectScript(-1f, -1f);
+        ok(!page.contains("elementFromPoint") && !page.contains("visualViewport"), "page-wide script has no hit testing");
+        ok(page.contains("flashvars_") && page.contains("document.querySelectorAll('video')"), "page-wide script uses the player and its definitions");
         String js = BrowserActionPolicy.inspectScript(0.25f, 0.5f);
         ok(js.contains("document.elementFromPoint"), "localized hit testing");
         ok(js.indexOf("add(v.currentSrc") < js.indexOf("all.forEach"), "actual selected source first");
         ok(!js.contains("fetch(") && !js.contains("XMLHttpRequest") && !js.contains("contentWindow"), "no network probes or iframe traversal");
+        ok(js.contains("flashvars_") && js.contains("mediaDefinitions"), "reads the player definitions the page already loaded");
+        ok(js.contains("og:title"), "page title for the catalog");
+        ok(js.contains("document.querySelectorAll('video')"), "falls back to the visible player");
         System.out.println(checks + " browser action checks passed");
     }
     private static void URL(String want, String raw) { eq(want, BrowserActionPolicy.bookmarkUrl(raw)); }
