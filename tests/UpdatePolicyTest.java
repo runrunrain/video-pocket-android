@@ -7,6 +7,14 @@ final class UpdatePolicyTest {
         n++;
     }
     public static void main(String[] args) {
+        check(UpdateFailure.http(403, "0", null).getMessage().contains("频繁"), "rate limit");
+        check(UpdateFailure.http(403, "1", null).getMessage().contains("拒绝"), "access denied");
+        check(UpdateFailure.http(429, null, null).getMessage().contains("频繁"), "too many requests");
+        check(UpdateFailure.http(404, null, null).getMessage().contains("404"), "missing release");
+        check(UpdateFailure.describe(new java.net.SocketTimeoutException(), "").contains("超时"), "timeout");
+        check(UpdateFailure.describe(new java.net.UnknownHostException(), "").contains("DNS"), "dns");
+        check(UpdateFailure.describe(new javax.net.ssl.SSLException("secret"), "").contains("安全连接"), "tls");
+        check(UpdateFailure.describe(new java.io.IOException("secret"), "fallback").equals("fallback"), "private details");
         for (String good : new String[]{"v0.2.0", "v1.0.0", "v10.99.100"}) {
             check(UpdatePolicy.stableTag(good), "accepted stable " + good);
         }

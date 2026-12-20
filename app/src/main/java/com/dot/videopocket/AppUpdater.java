@@ -106,7 +106,8 @@ final class AppUpdater {
                     boolean tell = userRequestedCheck;
                     userRequestedCheck = false;
                     busy = false;
-                    if (tell) toast("暂时无法验证更新，请稍后重试");
+                    if (tell) showFailure("检查更新失败", ex, ex instanceof PackageManager.NameNotFoundException
+                        ? "无法读取当前应用版本。" : "无法核对版本信息，请稍后重试。");
                 });
             }
         });
@@ -114,6 +115,13 @@ final class AppUpdater {
 
     private void reply(Runnable r) { activity.runOnUiThread(() -> { if (!destroyed && !activity.isFinishing()) r.run(); }); }
     private void toast(String s) { if (visible && !destroyed && !activity.isFinishing()) Toast.makeText(activity, s, Toast.LENGTH_SHORT).show(); }
+
+    private void showFailure(String title, Exception ex, String fallback) {
+        if (!visible || destroyed || activity.isFinishing()) return;
+        new AlertDialog.Builder(activity).setTitle(title)
+            .setMessage(UpdateFailure.describe(ex, fallback))
+            .setPositiveButton("知道了", null).show();
+    }
 
     private void offer(Release release) {
         if (!visible || destroyed || activity.isFinishing()) {
@@ -150,9 +158,9 @@ final class AppUpdater {
                 reply(() -> {
                     busy = false;
                     userRequestedCheck = false;
-                    toast(ex instanceof VerificationException
-                        ? "更新安装包未通过校验，未安装"
-                        : "更新下载失败，请检查网络或存储空间");
+                    showFailure("更新安装包获取失败", ex, ex instanceof VerificationException
+                        ? "安装包完整性、版本或签名校验失败，已停止安装。"
+                        : "下载或保存失败，请检查网络和存储空间。");
                 });
             }
         });
@@ -165,7 +173,7 @@ final class AppUpdater {
 
     private Release discover() throws IOException, JSONException, PackageManager.NameNotFoundException {
         PackageInfo local = installed();
-        JSONObject release = new JSONObject(getJson(UpdatePolicy.API, null, null, MAX_RELEASE_BYTES));
+        JSONObject release = getJson(UpdatePolicy.API, null, null, MAX_RELEASE_BYTES);
         if (!Boolean.FALSE.equals(release.get("draft")) || !Boolean.FALSE.equals(release.get("prerelease")))
             throw new IOException("Not a stable release");
         String tag = strictString(release, "tag_name");
@@ -182,17 +190,17 @@ final class AppUpdater {
         long apkSize = strictPositive(apkAsset, "size");
         if (metaSize > UpdatePolicy.MAX_META_BYTES || apkSize > UpdatePolicy.MAX_APK_BYTES)
             throw new IOException("Unexpected asset size");
-        JSONObject meta = new JSONObject(getJson(UpdatePolicy.assetUrl(tag, "update.json"), tag, "update.json", UpdatePolicy.MAX_META_BYTES));
+        JSONObject meta = getJson(UpdatePolicy.assetUrl(tag, "update.json"), tag, "update.json", UpdatePolicy.MAX_META_BYTES);
         String hash = strictString(meta, "sha256");
         long code = strictPositive(meta, "versionCode"), size = strictPositive(meta, "size");
         if (strictPositive(meta, "schemaVersion") != 1 || !tag.equals(strictString(meta, "tag"))
                 || !UpdatePolicy.digest(hash) || size != apkSize
                 || !UpdatePolicy.isUpgrade(local.getLongVersionCode(), code)) {
-            throw new IOException("Invalid GitHub release metadata");
+            throw new UpdateFailure("更新清单与发布版本或安装包大小不匹配，已停止更新。");
         }
         if (apkAsset.has("digest") && !apkAsset.isNull("digest") &&
                 !("sha256:" + hash).equals(strictString(apkAsset, "digest"))) {
-            throw new IOException("GitHub asset digest mismatch");
+            throw new UpdateFailure("更新清单与 GitHub 的安装包校验值不一致，已停止更新。");
         }
         return new Release(tag, code, hash, size);
     }
@@ -208,7 +216,7 @@ final class AppUpdater {
             }
             found = a;
         }
-        if (found == null) throw new IOException("Missing release asset");
+        if (found == null) throw new UpdateFailure("发布版本缺少 " + name + "，请等待发布完成。");
         return found;
     }
 
@@ -246,9 +254,10 @@ final class AppUpdater {
                 int status = connection.getResponseCode();
                 if (status == 200) { opened = true; return connection; }
                 if (tag == null || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
-                    throw new IOException("GitHub HTTP " + status);
+                    throw UpdateFailure.http(status, connection.getHeaderField("X-RateLimit-Remaining"),
+                        connection.getHeaderField("Retry-After"));
                 String next = connection.getHeaderField("Location");
-                if (!UpdatePolicy.allowedTransition(link, next, tag, name)) throw new IOException("Untrusted redirect");
+                if (!UpdatePolicy.allowedTransition(link, next, tag, name)) throw new UpdateFailure("下载地址跳转到未受信任的来源，已停止更新。");
                 link = next;
             } finally {
                 if (!opened) close(connection);
@@ -258,13 +267,25 @@ final class AppUpdater {
     }
     private void close(HttpsURLConnection c) { c.disconnect(); }
 
-    private String getJson(String link, String tag, String asset, int max) throws IOException {
+    private JSONObject getJson(String link, String tag, String asset, int max) throws IOException {
+        String source = tag == null ? "GitHub 版本接口（api.github.com）" : "更新清单（update.json）";
+        try {
+            return new JSONObject(readJson(link, tag, asset, max));
+        } catch (JSONException ex) {
+            throw new UpdateFailure(source + "返回的内容不是有效的 JSON。");
+        } catch (IOException ex) {
+            throw new UpdateFailure(source + "\n" + UpdateFailure.describe(ex, "请求失败，请检查网络后重试。"));
+        }
+    }
+
+    private String readJson(String link, String tag, String asset, int max) throws IOException {
         HttpsURLConnection c = connect(link, tag, asset);
         try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[4096];
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(40);
             for (int n; (n = in.read(buffer)) >= 0;) {
-                if (shutdown || System.nanoTime() > deadline || out.size() + n > max) throw new IOException("Response too large or interrupted");
+                if (System.nanoTime() > deadline) throw new java.net.SocketTimeoutException();
+                if (shutdown || out.size() + n > max) throw new IOException("Response too large or interrupted");
                 out.write(buffer, 0, n);
             }
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
@@ -282,7 +303,7 @@ final class AppUpdater {
             }
             if (!candidate.delete()) throw new IOException("Could not remove damaged staging file");
         }
-        if (dir.getUsableSpace() < release.size + 1024 * 1024) throw new IOException("Not enough free space");
+        if (dir.getUsableSpace() < release.size + 1024 * 1024) throw new UpdateFailure("存储空间不足，请清理空间后重试。");
         File partial = File.createTempFile("download-", ".part.apk", dir);
         String asset = UpdatePolicy.apkAsset(release.tag);
         try {
