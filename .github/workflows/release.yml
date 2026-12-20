@@ -25,10 +25,30 @@ jobs:
           expected="$(sed -n 's/^versionName=/v/p' release.properties)"
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$RELEASE_TAG" = "$expected"
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Set up Android compilation tools
         run: |
           set -euo pipefail
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          if test -n "${ANDROID_HOME:-}" && test -s "$ANDROID_HOME/platforms/android-35/android.jar" && test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"; then
+            printf 'SDK_PLATFORM_JAR=%s\nSDK_BUILD_TOOLS=%s\n' "$ANDROID_HOME/platforms/android-35/android.jar" "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+            javac -version
+            exit 0
+          fi
+          SDK="$RUNNER_TEMP/videopocket-sdk"
+          mkdir -p "$SDK"
+          cd "$SDK"
+          curl -fsSL --retry 3 --max-time 180 https://dl.google.com/android/repository/platform-35_r02.zip -o platform.zip
+          curl -fsSL --retry 3 --max-time 180 https://dl.google.com/android/repository/build-tools_r35_linux.zip -o tools.zip
+          echo '0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0  platform.zip' | sha256sum -c -
+          echo 'bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88  tools.zip' | sha256sum -c -
+          unzip -q platform.zip
+          unzip -q tools.zip
+          test -s android-35/android.jar
+          test -x android-15/apksigner
+          printf 'SDK_PLATFORM_JAR=%s\nSDK_BUILD_TOOLS=%s\n' "$SDK/android-35/android.jar" "$SDK/android-15" >> "$GITHUB_ENV"
           javac -version
       - name: Build and verify signed APK and update manifest
         env:
@@ -42,10 +62,10 @@ jobs:
           test -n "$KEYSTORE_B64"
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
           unset KEYSTORE_B64
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0" KEYSTORE="$KEYSTORE" \
+          ANDROID_JAR="$SDK_PLATFORM_JAR" \
+          BUILD_TOOLS="$SDK_BUILD_TOOLS" KEYSTORE="$KEYSTORE" \
           OUT_DIR="$RUNNER_TEMP/videopocket-release" tools/build.sh
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --min-sdk-version 29 --print-certs "$RUNNER_TEMP/videopocket-release/VideoPocket-${GITHUB_REF_NAME}.apk" |
+          "$SDK_BUILD_TOOLS/apksigner" verify --min-sdk-version 29 --print-certs "$RUNNER_TEMP/videopocket-release/VideoPocket-${GITHUB_REF_NAME}.apk" |
             grep -Fx 'Signer #1 certificate SHA-256 digest: 9e3d45dc9abae9464bc22de2e109075059b7c28e13636d4784084eb54d6d0b7e'
       - name: Publish assets together
         env:
