@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' }
+def releaseConfig = new Properties()
+rootProject.file('release.properties').withInputStream { releaseConfig.load(it) }
+android {
+    namespace 'com.dot.videopocket'
+    compileSdk 35
+    defaultConfig {
+        applicationId releaseConfig.getProperty('applicationId')
+        minSdk 29
+        targetSdk 35
+        versionCode releaseConfig.getProperty('versionCode').toInteger()
+        versionName releaseConfig.getProperty('versionName')
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}

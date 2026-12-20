@@ -1,0 +1,60 @@
+name: Android release
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-and-publish:
+    if: github.repository == 'runrunrain/video-pocket-android'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Check tag matches application version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          expected="$(sed -n 's/^versionName=/v/p' release.properties)"
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$RELEASE_TAG" = "$expected"
+      - name: Set up Android compilation tools
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          javac -version
+      - name: Build and verify signed APK and update manifest
+        env:
+          KEYSTORE_B64: ${{ secrets.VIDEOPOCKET_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.VIDEOPOCKET_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYSTORE="$(mktemp --suffix=.p12)"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          test -n "$KEYSTORE_B64"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          unset KEYSTORE_B64
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0" KEYSTORE="$KEYSTORE" \
+          OUT_DIR="$RUNNER_TEMP/videopocket-release" tools/build.sh
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --min-sdk-version 29 --print-certs "$RUNNER_TEMP/videopocket-release/VideoPocket-${GITHUB_REF_NAME}.apk" |
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 9e3d45dc9abae9464bc22de2e109075059b7c28e13636d4784084eb54d6d0b7e'
+      - name: Publish assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/videopocket-release"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "视频口袋 ${RELEASE_TAG#v}" --generate-notes \
+            "$files/VideoPocket-$RELEASE_TAG.apk" "$files/update.json"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

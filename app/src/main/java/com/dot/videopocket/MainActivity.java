@@ -1,0 +1,626 @@
+package com.dot.videopocket;
+
+import android.app.*;
+import android.content.*;
+import android.content.res.ColorStateList;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.text.TextUtils;
+import android.net.Uri;
+import android.os.*;
+import android.view.*;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.*;
+import android.widget.*;
+import java.io.*;
+import java.net.URI;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class MainActivity extends Activity {
+    static final int BG=0xff17191d, CARD=0xff22252b, BORDER=0xff353941, FG=0xfff1f3f6, MUTE=0xffb6beca, ACCENT=0xffa8c9ff;
+    static final String[] QUALITIES={"360p","720p","1080p"};
+    private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    private final Handler ui=new Handler(Looper.getMainLooper());
+    private final AtomicInteger blocked=new AtomicInteger();
+    private LinearLayout root, body;
+    private TextView status;
+    private EditText address;
+    private ProgressBar webProgress;
+    private Button back, forward, reload;
+    private LinearLayout chrome, dock;
+    private FrameLayout pageArea;
+    private View welcome, errorPanel;
+    private boolean loading, failedLoad, resetHistory;
+    private String currentAddress="", failedAddress="";
+    private AppUpdater updater;
+    private ScrollView offlineScroll;
+    private boolean localFullscreen, prepared, seeking;
+    private LinearLayout playerControls;
+    private Button playbackButton, fullscreenButton, rewindButton, fastForwardButton;
+    private SeekBar seek;
+    private TextView playerTime;
+    private final Runnable playbackTick=new Runnable() {
+        @Override public void run() {
+            if (player==null || isFinishing()) return;
+            updatePlayback();
+            ui.postDelayed(this,250);
+        }
+    };
+    private WebView web;
+    private VideoView player;
+    private volatile boolean blockAds=true;
+    private volatile String scope;
+    private DownloadManager dm;
+    private SharedPreferences prefs;
+    private String screen="";
+    private boolean savingSample;
+    private View customVideo;
+    private WebChromeClient.CustomViewCallback customCallback;
+    private final Runnable refresh=new Runnable() {
+        @Override public void run() {
+            if (!isFinishing() && "offline".equals(screen) && player==null && customVideo==null) {
+                showOffline();
+            }
+        }
+    };
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs=getSharedPreferences("video_pocket", MODE_PRIVATE);
+        dm=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
+        blockAds=prefs.getBoolean("blockAds",true);
+        root=column(); root.setBackgroundColor(BG);
+        root.setOnApplyWindowInsetsListener((v,insets)->{
+            if (Build.VERSION.SDK_INT>=30) {
+                android.graphics.Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());
+                v.setPadding(safe.left,safe.top,safe.right,safe.bottom);
+            } else {
+                v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
+        setContentView(root);
+        showBrowser();
+        updater=new AppUpdater(this);
+        updater.check(false);
+    }
+
+    private int dp(float x){return (int)(getResources().getDisplayMetrics().density*x+0.5f);}
+    private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
+    private TextView label(String s,int size,int color){
+        TextView v=new TextView(this);v.setText(s);v.setTextSize(size);v.setTextColor(color);return v;
+    }
+    private GradientDrawable surface(int color,int stroke,int radius){
+        GradientDrawable shape=new GradientDrawable();
+        shape.setColor(color);shape.setCornerRadius(dp(radius));
+        if(stroke!=0)shape.setStroke(dp(1),stroke);
+        return shape;
+    }
+    private Button action(String s,int color,int fill,int border,Runnable f){
+        Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setTextColor(color);b.setTextSize(14);
+        b.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));
+        b.setMinWidth(dp(48));b.setMinimumWidth(dp(48));b.setPadding(dp(10),0,dp(10),0);
+        b.setStateListAnimator(null);b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33a8c9ff),
+            surface(fill,border,11),surface(Color.WHITE,0,11)));
+        b.setOnClickListener(v->f.run());return b;
+    }
+    private void weight(LinearLayout parent,View child){parent.addView(child,new LinearLayout.LayoutParams(0,-2,1));}
+    private void add(LinearLayout parent, View child){
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(8);parent.addView(child,p);
+    }
+    private void gap(LinearLayout layout,int width){layout.addView(new View(this),new LinearLayout.LayoutParams(dp(width),1));}
+    private void space(LinearLayout layout,int height){layout.addView(new View(this),new LinearLayout.LayoutParams(1,dp(height)));}
+    private void detach(View v){if(v!=null && v.getParent() instanceof ViewGroup) ((ViewGroup)v.getParent()).removeView(v);}
+    private TextView title(String s,int sp){TextView t=label(s,sp,FG);t.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));return t;}
+    private LinearLayout card(){
+        LinearLayout panel=column();panel.setBackground(surface(CARD,BORDER,16));panel.setPadding(dp(16),dp(14),dp(16),dp(10));return panel;
+    }
+    private LinearLayout scrollContent(){
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);scroll.setClipToPadding(false);
+        LinearLayout list=column();list.setPadding(dp(18),dp(6),dp(18),dp(20));scroll.addView(list);
+        body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        if("offline".equals(screen))offlineScroll=scroll;
+        return list;
+    }
+    private void startScreen(String page,String heading){
+        ui.removeCallbacks(refresh); ui.removeCallbacks(playbackTick);
+        if(customVideo!=null)exitFullScreen();
+        if(localFullscreen)setLocalFullscreen(false);
+        if(web!=null){web.onPause();detach(web);}
+        if(player!=null){player.stopPlayback();player=null;}
+        screen=page;root.removeAllViews();root.setBackgroundColor(BG);
+        root.setFocusableInTouchMode(true);root.requestFocus();
+        chrome=column();chrome.setPadding(dp(18),dp(7),dp(18),dp(7));
+        LinearLayout bar=row();
+        if("play".equals(page)){
+            Button done=action("‹  完成",ACCENT,CARD,0,this::showOffline);bar.addView(done);gap(bar,12);
+        }
+        TextView name=title("browser".equals(page)?"视频口袋":heading,"play".equals(page)?18:23);
+        name.setSingleLine();name.setEllipsize(TextUtils.TruncateAt.END);
+        bar.addView(name,new LinearLayout.LayoutParams(0,dp(44),1));name.setGravity(Gravity.CENTER_VERTICAL);
+        chrome.addView(bar);root.addView(chrome);
+        body=column();root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+        dock=row();dock.setPadding(dp(12),dp(5),dp(12),dp(7));dock.setBackgroundColor(BG);
+        if(!"play".equals(page)){
+            nav("浏览","browser",this::showBrowser);gap(dock,6);
+            nav("片库","offline",this::showOffline);gap(dock,6);
+            nav("设置","settings",this::showSettings);
+        }
+        root.addView(dock);
+    }
+    private void nav(String title,String page,Runnable f){
+        boolean selected=page.equals(screen);
+        Button b=action(title,selected?ACCENT:MUTE,selected?CARD:Color.TRANSPARENT,selected?BORDER:0,f);
+        b.setSelected(selected);b.setContentDescription(title+(selected?"，已选中":""));
+        weight(dock,b);
+    }
+    private void showBrowser(){
+        if("browser".equals(screen)&&web!=null&&web.getParent()!=null)return;
+        startScreen("browser","浏览");
+        LinearLayout controls=column();controls.setPadding(dp(14),0,dp(14),dp(5));
+        LinearLayout field=row();field.setPadding(dp(10),0,dp(4),0);field.setBackground(surface(CARD,BORDER,13));
+        address=new EditText(this);address.setSingleLine();address.setTextSize(15);address.setHint("输入 HTTPS 网址");
+        address.setTextColor(FG);address.setHintTextColor(MUTE);address.setBackgroundColor(Color.TRANSPARENT);
+        address.setPadding(dp(3),0,dp(3),0);address.setSelectAllOnFocus(true);
+        address.setContentDescription("网站地址");
+        address.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        address.setText(currentAddress);
+        address.setOnEditorActionListener((v,id,event)->{
+            if(id==EditorInfo.IME_ACTION_GO||(event!=null&&event.getAction()==KeyEvent.ACTION_DOWN&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER)){
+                loadSite(address.getText().toString());return true;
+            }return false;
+        });
+        field.addView(address,new LinearLayout.LayoutParams(0,dp(48),1));
+        field.addView(action("前往",ACCENT,Color.TRANSPARENT,0,()->loadSite(address.getText().toString())));
+        add(controls,field);
+        LinearLayout options=row();
+        back=browserAction("‹","后退",()->moveHistory(-1));options.addView(back);gap(options,4);
+        forward=browserAction("›","前进",()->moveHistory(1));options.addView(forward);gap(options,4);
+        reload=browserAction("↻","重新加载",this::reloadPage);options.addView(reload);
+        status=label("",12,MUTE);status.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);status.setPadding(dp(8),0,0,0);
+        options.addView(status,new LinearLayout.LayoutParams(0,dp(48),1));controls.addView(options);
+        webProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);webProgress.setMax(100);
+        webProgress.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        controls.addView(webProgress,new LinearLayout.LayoutParams(-1,dp(3)));body.addView(controls);
+        pageArea=new FrameLayout(this);body.addView(pageArea,new LinearLayout.LayoutParams(-1,0,1));
+        if(web==null)makeWeb();
+        pageArea.addView(web,new FrameLayout.LayoutParams(-1,-1));web.onResume();
+        welcome=browserPanel("打开一个网站","在地址栏输入网址。浏览器不会自动打开外部应用。","输入网址",()->{
+            address.requestFocus();((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(address,InputMethodManager.SHOW_IMPLICIT);
+        });
+        errorPanel=browserPanel("页面未能加载","检查网络、网址或站点可用性，然后重试。","重试",this::reloadPage);
+        pageArea.addView(welcome,new FrameLayout.LayoutParams(-1,-1));pageArea.addView(errorPanel,new FrameLayout.LayoutParams(-1,-1));
+        refreshBrowser();
+    }
+    private View browserPanel(String heading,String detail,String cta,Runnable f){
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
+        LinearLayout shell=column();shell.setGravity(Gravity.CENTER);shell.setPadding(dp(22),dp(16),dp(22),dp(20));
+        LinearLayout panel=card();add(panel,title(heading,20));add(panel,label(detail,14,MUTE));
+        add(panel,action(cta,ACCENT,CARD,BORDER,f));shell.addView(panel,new LinearLayout.LayoutParams(-1,-2));scroll.addView(shell);
+        return scroll;
+    }
+    private Button browserAction(String symbol,String description,Runnable f){
+        Button b=action(symbol,FG,Color.TRANSPARENT,0,f);b.setTextSize(23);b.setContentDescription(description);return b;
+    }
+    private void loadSite(String input){
+        String entered=input.trim();
+        if(!entered.contains("://"))entered="https://"+entered;
+        URI url=Policy.https(entered);
+        if(url==null || Policy.isAd(url.getHost())){toast("请输入有效的 HTTPS 网站地址");return;}
+        String next=Policy.siteScope(url);
+        resetHistory=scope!=null&&!scope.equals(next);
+        scope=next;blocked.set(0);currentAddress=url.toString();failedAddress="";failedLoad=false;loading=true;
+        address.setText(currentAddress);
+        ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);
+        root.requestFocus();
+        web.loadUrl(currentAddress);refreshBrowser();
+    }
+    private boolean canMove(int offset){
+        if(web==null||resetHistory||scope==null)return false;
+        WebBackForwardList history=web.copyBackForwardList();
+        int index=history.getCurrentIndex()+offset;
+        if(index<0||index>=history.getSize())return false;
+        URI target=Policy.https(history.getItemAtIndex(index).getUrl());
+        return target!=null&&Policy.within(target.getHost(),scope);
+    }
+    private void moveHistory(int offset){
+        if(canMove(offset)){blocked.set(0);loading=true;failedLoad=false;web.goBackOrForward(offset);refreshBrowser();}
+    }
+    private void reloadPage(){
+        if(web==null||scope==null)return;
+        if(loading){web.stopLoading();loading=false;refreshBrowser();return;}
+        if(failedLoad){loadSite(failedAddress.isEmpty()?currentAddress:failedAddress);return;}
+        blocked.set(0);failedLoad=false;loading=true;web.reload();refreshBrowser();
+    }
+    private void refreshBrowser(){
+        if(!"browser".equals(screen)||web==null||webProgress==null)return;
+        back.setEnabled(canMove(-1));back.setAlpha(back.isEnabled()?1f:0.35f);
+        forward.setEnabled(canMove(1));forward.setAlpha(forward.isEnabled()?1f:0.35f);
+        reload.setEnabled(scope!=null);reload.setAlpha(reload.isEnabled()?1f:0.35f);
+        reload.setText(loading?"×":"↻");reload.setContentDescription(loading?"停止加载":"重新加载");
+        webProgress.setVisibility(loading?View.VISIBLE:View.INVISIBLE);webProgress.setProgress(Math.max(3,web.getProgress()));
+        boolean showPage=scope!=null&&!failedLoad;
+        if(welcome!=null)welcome.setVisibility(scope==null?View.VISIBLE:View.GONE);
+        if(errorPanel!=null)errorPanel.setVisibility(failedLoad?View.VISIBLE:View.GONE);
+        if(web.getParent()==pageArea)web.setVisibility(showPage?View.VISIBLE:View.INVISIBLE);
+        updateCounter();
+    }
+    private void updateCounter(){
+        if(status!=null && "browser".equals(screen))status.setText(blockAds?
+            "拦截已开 · "+blocked.get()+" 个请求" : "广告拦截已关");
+    }
+    private void showSettings(){
+        if("settings".equals(screen))return;
+        startScreen("settings","设置");
+        LinearLayout list=scrollContent();
+        LinearLayout browsing=card();add(browsing,title("浏览",18));
+        Switch toggle=new Switch(this);toggle.setText("拦截已知广告");toggle.setTextColor(FG);toggle.setMinHeight(dp(48));
+        toggle.setShowText(false);toggle.setChecked(blockAds);add(browsing,toggle);
+        add(browsing,label("仅拦截可识别的广告请求，不改变视频内容。",13,MUTE));
+        toggle.setOnCheckedChangeListener((view,on)->{
+            blockAds=on;prefs.edit().putBoolean("blockAds",on).apply();blocked.set(0);
+            if(web!=null&&scope!=null){loading=true;failedLoad=false;web.reload();}
+        });add(list,browsing);space(list,3);
+        LinearLayout updates=card();add(updates,title("应用更新",18));
+        try{add(updates,label("版本 "+getPackageManager().getPackageInfo(getPackageName(),0).versionName,14,MUTE));}
+        catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+        add(updates,action("检查更新",ACCENT,CARD,BORDER,()->{if(updater!=null)updater.check(true);}));
+        add(list,updates);space(list,3);
+        LinearLayout storage=card();add(storage,title("本地存储",18));
+        add(storage,label("视频只保存在应用内。卸载应用会删除这些文件。",14,MUTE));add(list,storage);
+    }
+
+    @SuppressWarnings("SetJavaScriptEnabled") private void makeWeb(){
+        web=new WebView(this);web.setBackgroundColor(BG);
+        WebSettings ws=web.getSettings();
+        ws.setJavaScriptEnabled(true);ws.setDomStorageEnabled(true);
+        ws.setAllowFileAccess(false);ws.setAllowContentAccess(false);
+        ws.setJavaScriptCanOpenWindowsAutomatically(false);ws.setSupportMultipleWindows(true);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        ws.setMediaPlaybackRequiresUserGesture(true);
+        ws.setSafeBrowsingEnabled(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
+        web.setWebChromeClient(new WebChromeClient(){
+            @Override public void onProgressChanged(WebView view,int progress){
+                if(progress==100)loading=false;
+                refreshBrowser();
+            }
+            @Override public void onShowCustomView(View v,CustomViewCallback c){
+                if(!"browser".equals(screen)||customVideo!=null){c.onCustomViewHidden();return;}
+                customVideo=v;customCallback=c;
+                for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.GONE);
+                root.addView(v,new LinearLayout.LayoutParams(-1,-1));
+                immersive(true);
+            }
+            @Override public void onHideCustomView(){exitFullScreen();}
+            @Override public boolean onCreateWindow(WebView w,boolean d,boolean g,Message result){return false;}
+        });
+        web.setWebViewClient(new WebViewClient(){
+            @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r){
+                if(!r.isForMainFrame()) return false;
+                URI u=Policy.https(r.getUrl().toString());
+                if(u!=null && Policy.within(u.getHost(),scope))return false;
+                toast("已阻止跳转到站外；可在地址栏主动打开");return true;
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r){
+                if(r.isForMainFrame()){
+                    URI requested=Policy.https(r.getUrl().toString());
+                    if(requested==null||!Policy.within(requested.getHost(),scope)){
+                        return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",
+                            Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
+                    }
+                }
+                if(!r.isForMainFrame()&&blockAds&&Policy.isAd(r.getUrl().getHost())){
+                    blocked.incrementAndGet();
+                    ui.removeCallbacks(counterUpdate);ui.postDelayed(counterUpdate,50);
+                    return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));
+                }
+                return null;
+            }
+            @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){
+                URI u=Policy.https(url);
+                if(u==null||!Policy.within(u.getHost(),scope)){
+                    w.stopLoading();loading=false;refreshBrowser();return;
+                }
+                loading=true;failedLoad=false;currentAddress=url;
+                if(address!=null&&!address.hasFocus())address.setText(url);
+                refreshBrowser();
+            }
+            @Override public void doUpdateVisitedHistory(WebView w,String url,boolean isReload){
+                URI u=Policy.https(url);
+                if(u!=null && Policy.within(u.getHost(),scope)){
+                    currentAddress=url;
+                    if(address!=null&&!address.hasFocus())address.setText(url);
+                    if(resetHistory){resetHistory=false;w.clearHistory();}
+                }
+                refreshBrowser();
+            }
+            @Override public void onPageFinished(WebView w,String url){
+                if(Objects.equals(url,w.getUrl()))loading=false;
+                refreshBrowser();
+            }
+            @Override public void onReceivedHttpError(WebView w,WebResourceRequest r,WebResourceResponse e){
+                if(r.isForMainFrame()&&e.getStatusCode()>=400&&e.getStatusCode()!=401&&e.getStatusCode()!=403)showLoadError(r.getUrl().toString());
+            }
+            @Override public void onReceivedError(WebView w,WebResourceRequest r,WebResourceError e){
+                if(r.isForMainFrame())showLoadError(r.getUrl().toString());
+            }
+            @Override public boolean onRenderProcessGone(WebView w,RenderProcessGoneDetail detail){
+                if(web==w){
+                    detach(w);w.destroy();web=null;loading=false;
+                    failedLoad=scope!=null;failedAddress=currentAddress;
+                    if("browser".equals(screen))showBrowser();
+                }
+                return true;
+            }
+        });
+        web.setDownloadListener((url,agent,disposition,mime,len)->{
+            URI u=Policy.https(url);
+            if(!Policy.isDirectVideo(u,mime)){toast("只支持网站明确提供的 HTTPS MP4 或 WebM 下载");return;}
+            proposeDownload(u,mime);
+        });
+    }
+    private final Runnable counterUpdate=this::updateCounter;
+    private void showLoadError(String url){
+        URI u=Policy.https(url);
+        if(u==null||!Policy.within(u.getHost(),scope))return;
+        failedAddress=url;loading=false;failedLoad=true;refreshBrowser();
+    }
+    private void immersive(boolean on){
+        if(Build.VERSION.SDK_INT>=30){
+            WindowInsetsController controller=getWindow().getInsetsController();
+            if(controller==null)return;
+            if(on){
+                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.systemBars());
+            }else controller.show(WindowInsets.Type.systemBars());
+        }else{
+            getWindow().getDecorView().setSystemUiVisibility(on?
+                View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY:0);
+        }
+    }
+    private void exitFullScreen(){
+        View v=customVideo;
+        if(v==null)return;
+        customVideo=null;detach(v);
+        for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.VISIBLE);
+        WebChromeClient.CustomViewCallback c=customCallback;customCallback=null;
+        immersive(false);
+        if(c!=null)c.onCustomViewHidden();
+    }
+
+    private void proposeDownload(URI u,String mime){
+        new AlertDialog.Builder(this).setTitle("保存授权视频")
+            .setMessage("文件来源："+u.getHost()+"\n清晰度由这个链接决定，不会重新编码。只保存你有权下载的视频。确认保存吗？")
+            .setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->enqueue(u,mime)).show();
+    }
+    private void enterDownload(){
+        EditText input=new EditText(this);input.setHint("https://…/video.mp4");input.setSingleLine();
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        LinearLayout inputContainer=column();inputContainer.setPadding(dp(20),dp(8),dp(20),0);
+        inputContainer.addView(input,new LinearLayout.LayoutParams(-1,dp(52)));
+        new AlertDialog.Builder(this).setTitle("添加授权视频直链").setMessage("使用公开的 HTTPS MP4 或 WebM 直链，不导入登录信息。")
+            .setView(inputContainer).setNegativeButton("取消",null).setPositiveButton("继续",(d,w)->{
+                URI u=Policy.https(input.getText().toString());
+                if(!Policy.isDirectVideo(u,null)){toast("请使用有效的 MP4 或 WebM 直链");return;}
+                proposeDownload(u,null);
+            }).show();
+    }
+    private void enqueue(URI u,String mime){
+        String name=Policy.safeName(u,mime);
+        try{
+            DownloadManager.Request req=new DownloadManager.Request(Uri.parse(u.toString()));
+            req.setTitle(name).setDescription("视频口袋 • 授权视频")
+                .setMimeType(name.endsWith(".webm")?"video/webm":"video/mp4")
+                .setAllowedOverRoaming(false)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(this,Environment.DIRECTORY_MOVIES,System.currentTimeMillis()+"-"+name);
+            long id=dm.enqueue(req);
+            prefs.edit().putString("download:"+id,name).apply();
+            if("offline".equals(screen))showOffline();
+            toast("已加入后台下载");
+        }catch(RuntimeException ex){toast("无法启动下载");}
+    }
+
+    private void showOffline(){
+        int previous="offline".equals(screen)&&offlineScroll!=null?offlineScroll.getScrollY():0;
+        startScreen("offline","片库");
+        LinearLayout list=scrollContent();
+        LinearLayout intro=card();
+        add(intro,title("离线视频",20));
+        add(intro,label("保存授权文件，没网也能继续看。",14,MUTE));
+        Button link=action("＋  添加视频直链",ACCENT,CARD,BORDER,this::enterDownload);add(intro,link);
+        Button sample=action(savingSample?"正在保存样片…":"选择样片清晰度",MUTE,CARD,0,this::pickSample);
+        sample.setEnabled(!savingSample);add(intro,sample);add(list,intro);
+        space(list,4);add(list,title("本地视频",18));
+        File[] samples=getFilesDir().listFiles((d,n)->n.matches("sample-(360p|720p|1080p)\\.mp4"));
+        boolean any=false,pending=false;
+        if(samples!=null){
+            Arrays.sort(samples);
+            for(File f:samples){
+                any=true; String name="授权测试样片 · "+f.getName().substring(7,f.getName().length()-4);
+                item(list,name,size(f.length()),()->play(Uri.fromFile(f),name),()->askDelete(name,()->{
+                    if(!f.delete())toast("文件未能删除");showOffline();
+                }),"删除");
+            }
+        }
+        TreeMap<Long,String> downloads=new TreeMap<>(Collections.reverseOrder());
+        for(Map.Entry<String,?> p:prefs.getAll().entrySet()){
+            if(p.getKey().startsWith("download:") && p.getValue() instanceof String){
+                try{downloads.put(Long.parseLong(p.getKey().substring(9)),(String)p.getValue());}
+                catch(NumberFormatException ignored){}
+            }
+        }
+        for(Map.Entry<Long,String> entry:downloads.entrySet()){
+            long id=entry.getKey();String name=entry.getValue();
+            try(Cursor c=dm.query(new DownloadManager.Query().setFilterById(id))){
+                if(c==null || !c.moveToFirst()){
+                    prefs.edit().remove("download:"+id).apply();continue;
+                }
+                any=true;
+                int state=c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                long done=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                long total=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                Runnable open=null;String note;String remove="删除";
+                if(state==DownloadManager.STATUS_SUCCESSFUL){
+                    Uri saved=dm.getUriForDownloadedFile(id);
+                    note="已保存 · "+size(done);
+                    if(saved!=null)open=()->play(saved,name);
+                }else if(state==DownloadManager.STATUS_FAILED){
+                    note="下载失败";
+                }else{
+                    pending=true;remove="取消";
+                    note=(state==DownloadManager.STATUS_PAUSED?"等待中":"下载中")+" · "+size(done)+(total>0?" / "+size(total):"");
+                }
+                item(list,name,note,open,()->askDelete(name,()->{
+                    dm.remove(id);prefs.edit().remove("download:"+id).apply();showOffline();
+                }),remove);
+            }catch(RuntimeException ex){any=true;add(list,label(name+" · 无法查询",14,MUTE));}
+        }
+        if(!any)add(list,label("还没有本地视频。可以先保存一份样片。",14,MUTE));
+        add(list,label("文件保存在本应用的本地目录，卸载应用会删除。",12,MUTE));
+        ScrollView restore=offlineScroll; if(previous>0)restore.post(()->restore.scrollTo(0,previous));
+        if(pending && !isFinishing())ui.postDelayed(refresh,2500);
+    }
+    private void item(LinearLayout list,String name,String detail,Runnable open,Runnable delete,String removeLabel){
+        LinearLayout panel=card();
+        TextView nameView=title(name,15);nameView.setMaxLines(2);nameView.setEllipsize(TextUtils.TruncateAt.END);
+        add(panel,nameView);add(panel,label(detail,13,MUTE));
+        LinearLayout actions=row();
+        if(open!=null){weight(actions,action("播放",ACCENT,CARD,BORDER,open));gap(actions,8);}
+        weight(actions,action(removeLabel,MUTE,CARD,0,delete));add(panel,actions);add(list,panel);
+    }
+    private void askDelete(String name,Runnable remove){
+        new AlertDialog.Builder(this).setTitle("移除本地项目？").setMessage(name)
+            .setNegativeButton("保留",null).setPositiveButton("移除",(d,w)->remove.run()).show();
+    }
+    private void pickSample(){
+        if(savingSample)return;
+        new AlertDialog.Builder(this).setTitle("选择要保存的清晰度").setItems(QUALITIES,(d,i)->copySample(QUALITIES[i])).show();
+    }
+    private void copySample(String quality){
+        savingSample=true;showOffline();
+        worker.execute(()->{
+            String name="sample-"+quality+".mp4";
+            File out=new File(getFilesDir(),name);
+            File temp=null;boolean ok=false;
+            try{
+                temp=File.createTempFile("sample-", ".part",getFilesDir());
+                try(InputStream in=getAssets().open(name);FileOutputStream dest=new FileOutputStream(temp)){
+                    byte[] buffer=new byte[32768];int n;
+                    while((n=in.read(buffer))!=-1)dest.write(buffer,0,n);
+                    dest.getFD().sync();
+                }
+                ok=temp.renameTo(out);
+            }catch(IOException ignored){}finally{if(temp!=null && temp.exists())temp.delete();}
+            final boolean saved=ok;
+            ui.post(()->{
+                if(isDestroyed())return;
+                savingSample=false;
+                toast(saved?quality+" 样片已保存":"样片保存失败");
+                if("offline".equals(screen))showOffline();
+            });
+        });
+    }
+    private void play(Uri uri,String name){
+        startScreen("play",name);
+        prepared=false;seeking=false;
+        FrameLayout frame=new FrameLayout(this);frame.setBackgroundColor(Color.BLACK);
+        player=new VideoView(this);
+        frame.addView(player,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+        body.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
+        playerControls=column();playerControls.setPadding(dp(14),dp(7),dp(14),dp(7));
+        seek=new SeekBar(this);seek.setContentDescription("播放进度");seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        seek.setThumbTintList(ColorStateList.valueOf(ACCENT));seek.setPadding(dp(6),0,dp(6),0);
+        playerControls.addView(seek,new LinearLayout.LayoutParams(-1,dp(44)));
+        playerTime=label("正在打开…",12,MUTE);playerTime.setTypeface(Typeface.MONOSPACE);
+        playerControls.addView(playerTime);
+        LinearLayout actions=row();
+        rewindButton=action("−10 秒",MUTE,Color.TRANSPARENT,0,()->jump(-10000));
+        rewindButton.setContentDescription("后退十秒");weight(actions,rewindButton);
+        playbackButton=action("暂停",ACCENT,CARD,BORDER,this::togglePlayback);weight(actions,playbackButton);
+        fastForwardButton=action("+10 秒",MUTE,Color.TRANSPARENT,0,()->jump(10000));
+        fastForwardButton.setContentDescription("前进十秒");weight(actions,fastForwardButton);
+        fullscreenButton=action("全屏",MUTE,Color.TRANSPARENT,0,()->setLocalFullscreen(!localFullscreen));weight(actions,fullscreenButton);
+        add(playerControls,actions);body.addView(playerControls);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onStartTrackingTouch(SeekBar b){seeking=true;}
+            @Override public void onProgressChanged(SeekBar b,int value,boolean fromUser){
+                if(fromUser&&player!=null&&prepared){
+                    if(seeking)playerTime.setText(time(value)+" / "+time(player.getDuration()));
+                    else player.seekTo(value);
+                }
+            }
+            @Override public void onStopTrackingTouch(SeekBar b){
+                if(player!=null&&prepared)player.seekTo(b.getProgress());seeking=false;updatePlayback();
+            }
+        });
+        player.setOnPreparedListener(mp->{prepared=true;updatePlayback();});
+        player.setOnCompletionListener(mp->updatePlayback());
+        player.setOnErrorListener((m,w,x)->{
+            prepared=false;updatePlayback();playerTime.setText("无法播放该文件");toast("这个视频文件无法播放");return true;
+        });
+        player.setOnClickListener(v->togglePlayback());
+        player.setVideoURI(uri);player.start();updatePlayback();ui.post(playbackTick);
+    }
+    private void togglePlayback(){
+        if(player==null||!prepared)return;
+        if(player.isPlaying())player.pause();
+        else{if(player.getCurrentPosition()>=player.getDuration()-250)player.seekTo(0);player.start();}
+        updatePlayback();
+    }
+    private void jump(int delta){
+        if(player==null||!prepared)return;
+        player.seekTo(Math.max(0,Math.min(player.getDuration(),player.getCurrentPosition()+delta)));
+        updatePlayback();
+    }
+    private static String time(int milliseconds){
+        int secs=Math.max(0,milliseconds)/1000;
+        return secs>=3600?String.format(Locale.ROOT,"%d:%02d:%02d",secs/3600,(secs/60)%60,secs%60):
+            String.format(Locale.ROOT,"%02d:%02d",secs/60,secs%60);
+    }
+    private void updatePlayback(){
+        if(player==null||seek==null)return;
+        int total=prepared?player.getDuration():0;
+        seek.setEnabled(prepared&&total>0);rewindButton.setEnabled(seek.isEnabled());fastForwardButton.setEnabled(seek.isEnabled());
+        playbackButton.setEnabled(prepared);
+        if(prepared){
+            int position=player.getCurrentPosition();
+            if(!seeking){seek.setMax(total);seek.setProgress(position);playerTime.setText(time(position)+" / "+time(total));}
+            playbackButton.setText(player.isPlaying()?"暂停":position>=total-250?"重播":"播放");
+        }
+    }
+    private void setLocalFullscreen(boolean on){
+        localFullscreen=on;
+        if(chrome!=null)chrome.setVisibility(on?View.GONE:View.VISIBLE);
+        if(fullscreenButton!=null)fullscreenButton.setText(on?"退出全屏":"全屏");
+        immersive(on);
+    }
+    private String size(long n){return n>=1024*1024?String.format(Locale.ROOT,"%.1f MB",n/1048576.0):String.format(Locale.ROOT,"%.0f KB",n/1024.0);}
+    private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
+    @Override public void onBackPressed(){
+        if(customVideo!=null){exitFullScreen();return;}
+        if(localFullscreen){setLocalFullscreen(false);return;}
+        if("play".equals(screen)){showOffline();return;}
+        if("browser".equals(screen)&&canMove(-1)){moveHistory(-1);return;}
+        if(!"browser".equals(screen)){showBrowser();return;}
+        super.onBackPressed();
+    }
+    @Override protected void onPause(){if(web!=null)web.onPause();if(player!=null)player.pause();super.onPause();}
+    @Override protected void onResume(){super.onResume();if(web!=null&&"browser".equals(screen))web.onResume();}
+    @Override protected void onDestroy(){
+        if(updater!=null)updater.destroy();
+        ui.removeCallbacksAndMessages(null);worker.shutdown();
+        if(player!=null)player.stopPlayback();if(web!=null){detach(web);web.destroy();}
+        super.onDestroy();
+    }
+}
