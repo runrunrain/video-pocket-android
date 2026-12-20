@@ -101,6 +101,16 @@ public final class HlsCacheTest {
         try{copyTs(stream,new ByteArrayOutputStream(),packet,188*3);}catch(IOException expected){budgetHeld=true;}
         if(!budgetHeld)throw new AssertionError("Budget ignored");
         count++;
+        long gib=1024L*1024*1024;
+        HlsCache.Budget large=new HlsCache.Budget(8*gib);
+        large.use(5*gib);
+        large.use(3*gib);
+        try{large.use(1);throw new AssertionError("Exceeded limit by one byte");}
+        catch(HlsCache.TooLarge expected){count++;}
+        HlsCache.Budget unlimited=new HlsCache.Budget(Long.MAX_VALUE);
+        unlimited.use(9*gib);
+        unlimited.use(1);
+        count++;
         eq("https://cn.example.com/",HlsCache.refererOrigin("https://CN.example.com/view_video.php?viewkey=ph_1#top"));
         eq("https://www.example.org/",HlsCache.refererOrigin("https://www.example.org:443/"));
         eq(null,HlsCache.refererOrigin(null));
@@ -138,7 +148,7 @@ public final class HlsCacheTest {
         for(ClearHls.Variant variant:variants){
             ClearHls.Plan plan=ClearHls.media(variant.uri,text(fixture,variant.uri));
             String height=variant.label.substring(0,variant.label.indexOf('p'));
-            HlsCache.Budget budget=new HlsCache.Budget(HlsCache.MEDIA_LIMIT);
+            HlsCache.Budget budget=new HlsCache.Budget(Long.MAX_VALUE);
             try(OutputStream video=Files.newOutputStream(output.resolve(height+".mp4"))){
                 copy(fixture,plan.initialization,video,true,budget);
                 for(URI part:plan.segments)copy(fixture,part,video,false,budget);

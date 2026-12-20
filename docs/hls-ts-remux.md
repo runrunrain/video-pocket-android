@@ -8,7 +8,7 @@
 
 ## 下载
 
-原生 `HttpsURLConnection`：不带 WebView Cookie，不跟随重定向，Referer 只带页面 origin（部分 CDN 只向带 Referer 的播放器请求供片）。每段按 188/192/204 字节同步字节校验，错误页和截断包直接失败；总时长 1 小时，总体积 512 MiB，单段 32 MiB。清单解析保持"未知即拒绝"：任何 `#EXT-X-KEY`、直播或滑动窗口、`#EXT-X-DISCONTINUITY`、字节范围、独立音轨渲染组都不支持。
+原生 `HttpsURLConnection`：不带 WebView Cookie，不跟随重定向，Referer 只带页面 origin（部分 CDN 只向带 Referer 的播放器请求供片）。每段按 188/192/204 字节同步字节校验，错误页和截断包直接失败；总时长 1 小时，总体积默认不限，可在设置中调整，单段 32 MiB。清单解析保持"未知即拒绝"：任何 `#EXT-X-KEY`、直播或滑动窗口、`#EXT-X-DISCONTINUITY`、字节范围、独立音轨渲染组都不支持。
 
 ## 封装
 

@@ -11,7 +11,6 @@ import javax.net.ssl.HttpsURLConnection;
 
 /** Consumes an explicit, one-time first-party file grant. Does not use a WebView session. */
 final class AuthorizedFile {
-    private static final long MAX_BYTES=512L*1024*1024;
     private static final int HEADER_LIMIT=4096;
     private static final int IO_TIMEOUT=10_000;
 
@@ -56,7 +55,7 @@ final class AuthorizedFile {
     static Grant grant(String page,String rawUrl,String rawMime,long bytes,String rawTitle){
         URI url=sameOrigin(page,rawUrl);
         String mime=rawMime==null?"":rawMime.trim().toLowerCase(Locale.ROOT);
-        if(url==null||(!"video/mp4".equals(mime)&&!"video/webm".equals(mime))||bytes<16||bytes>MAX_BYTES)
+        if(url==null||(!"video/mp4".equals(mime)&&!"video/webm".equals(mime))||bytes<16)
             return null;
         return new Grant(url,mime,BrowserActionPolicy.label(rawTitle),bytes);
     }
@@ -98,7 +97,7 @@ final class AuthorizedFile {
             if(!validHeader(header,grant))throw new IOException("Not a supported media container");
             output.write(header);
             long done=header.length;
-            int last=(int)(done*100/grant.bytes);
+            int last=(int)(done*100.0/grant.bytes);
             progress.accept(Math.min(last,99));
             byte[] block=new byte[32*1024];
             while(done<grant.bytes){
@@ -107,7 +106,7 @@ final class AuthorizedFile {
                 if(n<0)throw new EOFException("Incomplete video");
                 if(n==0)continue;
                 output.write(block,0,n);done+=n;
-                int percent=(int)(done*100/grant.bytes);
+                int percent=(int)(done*100.0/grant.bytes);
                 if(percent!=last){last=percent;progress.accept(Math.min(percent,99));}
             }
             check(cancel,started);

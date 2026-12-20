@@ -435,11 +435,34 @@ public final class MainActivity extends Activity {
                 refreshHistory();
             }).show();
     }
+    private static final String LIMIT_KEY="cacheLimitBytes";
+    private static final long MIB=1024L*1024;
+    private static final long[] LIMITS={Long.MAX_VALUE,512*MIB,1024*MIB,2048*MIB,4096*MIB,8192*MIB};
+    private static final String[] LIMIT_NAMES={"不限大小","512 MiB","1 GiB","2 GiB","4 GiB","8 GiB"};
+    private int limitIndex(){
+        long value=prefs.getLong(LIMIT_KEY,Long.MAX_VALUE);
+        for(int i=0;i<LIMITS.length;i++)if(LIMITS[i]==value)return i;
+        return 0;
+    }
+    private String limitSummary(){return "单个视频 · "+LIMIT_NAMES[limitIndex()];}
+    private LinearLayout sizeSettings(){
+        LinearLayout panel=card();
+        add(panel,title("缓存大小",18));
+        Button select=action(limitSummary()+"  ›",ACCENT,CARD,BORDER,()->{});
+        select.setOnClickListener(v->PocketSheet.choices(this,"单个视频大小上限","仅对新加入的缓存任务生效",LIMIT_NAMES,limitIndex(),i->{
+            prefs.edit().putLong(LIMIT_KEY,LIMITS[i]).apply();
+            select.setText(limitSummary()+"  ›");
+        }));
+        add(panel,select);
+        add(panel,label("适用于 HLS 和站点授权视频。系统直链下载不受此设置影响。大文件转封装需要额外空间。",13,MUTE));
+        return panel;
+    }
     private void showSettings(){
         if("settings".equals(screen))return;
         startScreen("settings","设置");
         LinearLayout list=scrollContent();
         add(list,parallelSettings());
+        add(list,sizeSettings());
         LinearLayout tips=card();add(tips,title("播放手势",18));
         add(tips,label("横滑预览进度，松开跳转。左侧上下滑调亮度，右侧上下滑调音量。",14,MUTE));add(list,tips);
         LinearLayout browsing=card();add(browsing,title("浏览",18));
@@ -614,7 +637,7 @@ public final class MainActivity extends Activity {
         String page=view==null?null:view.getUrl();
         if(failedLoad||AuthorizedFile.sameOrigin(page,endpoint.toString())==null)return;
         if(preparation!=null){toast("请等待当前视频解析完成");return;}
-        chooseCategory("保存站点授权视频","使用你在此网站的登录状态申请离线权限；文件保存在本机。",
+        chooseCategory("保存站点授权视频","使用你在此网站的登录状态申请离线权限；文件保存在本机。\n"+limitSummary(),
             currentSaveCategory(),"开始保存",category->{
                 if(preparation!=null||view!=web||!"browser".equals(screen)||!Objects.equals(page,view.getUrl())){
                     toast("当前页面已变更或正在解析视频");return;
@@ -625,6 +648,9 @@ public final class MainActivity extends Activity {
                 offlineAuthorization.request(view,page,endpoint,grant->{
                     requestingAuthorization=false;
                     if(finishLocalSave(job)&&!job.get()){
+                        if(grant.bytes>LIMITS[limitIndex()]){
+                            toast("视频超过 "+LIMIT_NAMES[limitIndex()]+"，可在设置中调整缓存大小");return;
+                        }
                         submit(grant.title,"站点授权",task->saveAuthorized(grant,category,task));
                     }
                 },error->{
@@ -710,8 +736,8 @@ public final class MainActivity extends Activity {
     private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality,long bitrate,String pageUrl,String title){
         boolean ts=ClearHls.TS.equals(plan.container);
         chooseCategory("缓存 · "+quality,estimate(plan.durationSeconds,bitrate)+(ts?
-            "将无损封装为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。":
-            "保存为本地 MP4，不重新编码。请保持应用运行，单个视频上限为 512 MiB。"),
+            "将无损封装为本地 MP4，不重新编码。":
+            "保存为本地 MP4，不重新编码。")+"请保持应用运行。\n"+limitSummary(),
             currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category,pageUrl,title));
     }
     /** Bitrate × duration is only an estimate; playlists carry no byte sizes. */
@@ -721,25 +747,27 @@ public final class MainActivity extends Activity {
         return bitrate>0?line+" · 预估约 "+size((long)(bitrate*seconds/8))+"\n":line+"\n";
     }
     private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title){
-        submit(TextUtils.isEmpty(title)?uri.getHost():title,"HLS · "+quality,task->downloadHls(uri,plan,quality,category,pageUrl,title,task));
+        long limit=LIMITS[limitIndex()];
+        submit(TextUtils.isEmpty(title)?uri.getHost():title,"HLS · "+quality,task->downloadHls(uri,plan,quality,category,pageUrl,title,limit,task));
     }
-    private void downloadHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title,CacheQueue.Task task){
+    private void downloadHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title,long limit,CacheQueue.Task task){
         AtomicBoolean job=task.cancelled;
         File dir=getFilesDir(), cacheDir=getCacheDir();
         transfers.execute(()->{
             File temp=null,mp4=null,output=null;
             boolean saved=false;
+            boolean tooLarge=false;
             try{
                 ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,pageUrl,job::get));
                 temp=File.createTempFile("hls-cache-", ".part",cacheDir);
-                HlsCache.download(chosen,temp,pageUrl,job::get,task.progress::set);
+                HlsCache.download(chosen,temp,pageUrl,limit,job::get,task.progress::set);
                 task.progress.set(100);
                 validateClearVideo(temp,job);
                 if(!job.get()){
                     if(ClearHls.TS.equals(chosen.container)){
                         task.progress.set(101);
                         mp4=File.createTempFile("hls-remux-", ".part",cacheDir);
-                        try{TsRemux.toMp4(temp,mp4,job::get);validateClearVideo(mp4,job);}
+                        try{TsRemux.toMp4(temp,mp4,limit,job::get);validateClearVideo(mp4,job);}
                         catch(IOException|RuntimeException ex){
                             mp4.delete();mp4=null;
                             // A cancelled remux is not a remux failure: never keep a stream the user stopped.
@@ -756,14 +784,16 @@ public final class MainActivity extends Activity {
                     catalog.renameVideo(key,title==null||title.isEmpty()?"网页视频 · "+quality:title);
                     saved=true;
                 }
-            }catch(IOException|RuntimeException ignored){}
+            }catch(HlsCache.TooLarge exceeded){tooLarge=true;}
+            catch(IOException|RuntimeException ignored){}
             finally{
                 if(temp!=null&&temp.exists())temp.delete();
                 if(mp4!=null&&mp4.exists())mp4.delete();
                 if(!saved&&output!=null&&output.exists())output.delete();
             }
             final boolean ok=saved, transport=output!=null&&output.getName().endsWith(".ts");
-            ui.post(()->{if(complete(task))toast(ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):job.get()?"已取消缓存":"缓存失败：视频格式、网络或存储不符合要求");});
+            final String failure=tooLarge?"视频超过缓存上限，可在设置中调整缓存大小":"缓存失败：视频格式、网络或存储不符合要求";
+            ui.post(()->{if(complete(task))toast(ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):job.get()?"已取消缓存":failure);});
         });
     }
     private boolean finishLocalSave(AtomicBoolean job){

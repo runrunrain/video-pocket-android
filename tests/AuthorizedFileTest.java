@@ -28,7 +28,8 @@ public final class AuthorizedFileTest {
         uri(null,"https://MEDIA.EXAMPLE.COM:444/file");
         eq(null,AuthorizedFile.sameOrigin("https://doubleclick.net/page","/authorized"));
         eq(null,AuthorizedFile.grant(PAGE,"/file","video/mp4",15,"title"));
-        eq(null,AuthorizedFile.grant(PAGE,"/file","video/mp4",512L*1024*1024+1,"title"));
+        long large=5L*1024*1024*1024;
+        eq(large,AuthorizedFile.grant(PAGE,"/file","video/mp4",large,"title").bytes);
         eq(null,AuthorizedFile.grant(PAGE,"/file","application/octet-stream",32,"title"));
         eq(null,AuthorizedFile.grant(PAGE,"/file","video/mp4; charset=utf-8",32,"title"));
 

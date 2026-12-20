@@ -15,7 +15,6 @@ import javax.net.ssl.HttpsURLConnection;
  */
 final class HlsCache {
     private static final int PLAYLIST_LIMIT=512*1024;
-    static final int MEDIA_LIMIT=512*1024*1024;
     private static final int PART_LIMIT=32*1024*1024;
     private static final int TOTAL_SECONDS=3600;
 
@@ -29,10 +28,10 @@ final class HlsCache {
         });
     }
 
-    static void download(ClearHls.Plan plan,File output,String referer,BooleanSupplier cancel,IntConsumer progress) throws IOException{
+    static void download(ClearHls.Plan plan,File output,String referer,long limit,BooleanSupplier cancel,IntConsumer progress) throws IOException{
         Deadline deadline=new Deadline(cancel,TOTAL_SECONDS);
         try(FileOutputStream file=new FileOutputStream(output)){
-            Budget budget=new Budget(MEDIA_LIMIT);
+            Budget budget=new Budget(limit);
             if(plan.initialization!=null)
                 fetch(plan.initialization,PART_LIMIT,deadline,referer,in->{copyPart(in,file,true,budget);return null;});
             int[] packet={0};
@@ -180,11 +179,12 @@ final class HlsCache {
         throw new IOException("Transport stream sync");
     }
 
+    static final class TooLarge extends IOException {}
     static final class Budget {
         private long remaining;
         Budget(long remaining){this.remaining=remaining;}
         void use(long count)throws IOException{
-            if(count<0||count>remaining)throw new IOException("Total size");
+            if(count<0||count>remaining)throw new TooLarge();
             remaining-=count;
         }
     }

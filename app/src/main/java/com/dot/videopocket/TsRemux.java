@@ -17,18 +17,17 @@ import java.util.function.BooleanSupplier;
  * caller can keep the transport stream instead of a broken MP4.
  */
 final class TsRemux {
-    private static final long MAX_BYTES=HlsCache.MEDIA_LIMIT;
     private static final int MIN_BUFFER=4*1024*1024, MAX_BUFFER=64*1024*1024;
 
     private TsRemux(){}
 
-    static void toMp4(File source,File target,BooleanSupplier cancel) throws IOException {
+    static void toMp4(File source,File target,long limit,BooleanSupplier cancel) throws IOException {
         MediaExtractor extractor=new MediaExtractor();
         MediaMuxer muxer=null;
         boolean finished=false;
         try{
             long bytes=source.length();
-            if(bytes<188||bytes>MAX_BYTES)throw new IOException("Source size");
+            if(bytes<188||bytes>limit)throw new IOException("Source size");
             extractor.setDataSource(source.getAbsolutePath());
             int count=extractor.getTrackCount();
             List<Integer> selected=new ArrayList<>();
@@ -67,12 +66,13 @@ final class TsRemux {
                 info.set(0,size,extractor.getSampleTime(),
                     (flags&MediaExtractor.SAMPLE_FLAG_SYNC)!=0?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);
                 muxer.writeSampleData(index[track],holder[0],info);
+                if(size>limit-written)throw new IOException("Output size");
                 written+=size;
-                if(written>MAX_BYTES)throw new IOException("Output size");
                 extractor.advance();
             }
             if(written==0)throw new IOException("No samples");
             muxer.stop();
+            if(target.length()>limit)throw new IOException("Output size");
             finished=true;
         }catch(IllegalStateException|IllegalArgumentException e){
             throw new IOException("Remux failed",e);
