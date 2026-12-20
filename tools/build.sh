@@ -20,7 +20,9 @@ ANDROID_JAR="$(realpath "$ANDROID_JAR")"; KEYSTORE="$(realpath "$KEYSTORE")"
 if [[ -n "${ECJ_JAR:-}" ]]; then compiler=(java -jar "$ECJ_JAR" -source 8 -target 8); else compiler=(javac -source 8 -target 8); fi
 "${compiler[@]}" -encoding UTF-8 -bootclasspath "$ANDROID_JAR:$bt/core-lambda-stubs.jar" -d "$work/classes" "$src"/java/com/dot/videopocket/*.java
 "${compiler[@]}" -encoding UTF-8 -bootclasspath "$ANDROID_JAR:$bt/core-lambda-stubs.jar" -cp "$work/classes" -d "$work/tests" tests/*Test.java
-for f in tests/*Test.java; do java -cp "$work/tests:$work/classes" "com.dot.videopocket.$(basename "$f" .java)"; done
+test_cp="$work/tests:$work/classes:$ANDROID_JAR"
+for f in tests/*Test.java; do java -cp "$test_cp" "com.dot.videopocket.$(basename "$f" .java)"; done
+java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-script | node tests/browser-gesture.test.js
 "$bt/d8" --min-api 29 --lib "$ANDROID_JAR" --output "$work/dex" "$work"/classes/com/dot/videopocket/*.class
 sed -e "1s|<manifest |<manifest package=\"$applicationId\" |" \
     -e "s|\${applicationId}|$applicationId|g" "$src/AndroidManifest.xml" > "$work/AndroidManifest.xml"

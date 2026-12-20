@@ -1,0 +1,340 @@
+package com.dot.videopocket;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.text.InputFilter;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.View;
+import android.webkit.WebView;
+import android.widget.EditText;
+import android.widget.Toast;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+/** Local bookmarks and foreground gesture actions. No WebView bridge or network scraping. */
+final class BrowserActions {
+    interface Save { void confirm(URI url, String mime); }
+    private static final String BOOKMARKS = "pages";
+    private static final int MAX_BOOKMARKS = 150;
+    private static final int MAX_SOURCES = 12;
+    private final Activity activity;
+    private final SharedPreferences prefs;
+    private WebView installed;
+    private AlertDialog videoMenu;
+    private float downX;
+    private float downY;
+    private long gesture;
+    private boolean retainedTouch;
+    private boolean destroyed;
+
+    BrowserActions(Activity activity) {
+        this.activity = activity;
+        prefs = activity.getSharedPreferences("browser_actions", Context.MODE_PRIVATE);
+    }
+
+    void install(WebView web, Save save) {
+        if (installed != null && installed != web) detach(installed);
+        installed = web;
+        GestureDetector detector = new GestureDetector(activity,
+            new GestureDetector.SimpleOnGestureListener() {
+                @Override public boolean onDown(MotionEvent e) { return true; }
+                @Override public void onLongPress(MotionEvent e) {
+                    if (retainedTouch) inspectVideo(web, save, e.getX(), e.getY(), gesture);
+                }
+            });
+        final int slop = android.view.ViewConfiguration.get(activity).getScaledTouchSlop();
+        web.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                gesture++;
+                retainedTouch = true;
+                downX = event.getX();
+                downY = event.getY();
+            } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN ||
+                    (action == MotionEvent.ACTION_MOVE &&
+                        Math.hypot(event.getX() - downX, event.getY() - downY) > slop)) {
+                if (retainedTouch) gesture++;
+                retainedTouch = false;
+            }
+            detector.onTouchEvent(event);
+            // Keep WebView-native text selection, controls, scrolling and zoom behavior.
+            return false;
+        });
+    }
+
+    void detach(WebView web) {
+        if (web == null || installed != web) return;
+        installed = null;
+        gesture++;
+        retainedTouch = false;
+        if (videoMenu != null) videoMenu.dismiss();
+        videoMenu = null;
+        web.setOnTouchListener(null);
+    }
+
+    void destroy() {
+        destroyed = true;
+        detach(installed);
+    }
+
+    private boolean active(WebView view) {
+        return !destroyed && !activity.isFinishing() && !activity.isDestroyed() &&
+            installed == view && view.isShown() && view.getWindowVisibility() == View.VISIBLE;
+    }
+
+    private void inspectVideo(WebView view, Save save, float x, float y, long ticket) {
+        String page = view.getUrl();
+        if (!active(view) || view.getWidth() <= 0 || Policy.https(page) == null) return;
+        String script = BrowserActionPolicy.inspectScript(x / view.getWidth(), y / view.getWidth());
+        view.evaluateJavascript("JSON.stringify(" + script + ")", value -> {
+            if (!active(view) || ticket != gesture || !Objects.equals(page, view.getUrl()) ||
+                (videoMenu != null && videoMenu.isShowing())) return;
+            try {
+                if (value == null || value.length() > 110000 || "null".equals(value)) return;
+                Object decoded = new JSONTokener(value).nextValue();
+                // An explicitly stringified response avoids engine differences in object serialization.
+                if (!(decoded instanceof String) || "null".equals(decoded)) return;
+                JSONObject result = new JSONObject((String) decoded);
+                if (!result.optBoolean("video")) return;
+                Map<URI, Source> sources = new LinkedHashMap<>();
+                JSONArray candidates = result.optJSONArray("sources");
+                if (candidates != null) for (int i = 0; i < Math.min(candidates.length(), MAX_SOURCES); i++) {
+                    JSONObject item = candidates.optJSONObject(i);
+                    if (item == null) continue;
+                    URI uri = BrowserActionPolicy.media(item.optString("url"), item.optString("mime"));
+                    if (uri == null || sources.containsKey(uri)) continue;
+                    String mime = BrowserActionPolicy.format(uri, item.optString("mime"));
+                    if (mime == null) continue;
+                    String label = BrowserActionPolicy.label(item.optString("label"));
+                    boolean current = item.optBoolean("current");
+                    String title = current ? "保存当前原文件" : "保存可用版本";
+                    if (!label.isEmpty()) title += " · " + label;
+                    title += " · " + ("video/webm".equals(mime) ? "WebM" : "MP4");
+                    if (!current && label.isEmpty()) title += " " + (sources.size() + 1);
+                    sources.put(uri, new Source(uri, mime, title));
+                }
+                if (sources.isEmpty()) {
+                    videoMenu = new AlertDialog.Builder(activity)
+                        .setTitle("此视频没有可直接保存的原文件")
+                        .setMessage("仅支持网页明确提供的 HTTPS MP4 或 WebM。分段流、受保护媒体和仅能在线播放的视频不会被提取。")
+                        .setPositiveButton("知道了", null).show();
+                    return;
+                }
+                List<Source> options = new ArrayList<>(sources.values());
+                String[] labels = new String[options.size()];
+                for (int i = 0; i < labels.length; i++) labels[i] = options.get(i).label;
+                videoMenu = new AlertDialog.Builder(activity).setTitle("保存视频原文件 · 不转码")
+                    .setItems(labels, (d, i) -> {
+                        Source source = options.get(i);
+                        if (active(view) && Objects.equals(page, view.getUrl())) save.confirm(source.url, source.mime);
+                    })
+                    .setNegativeButton("取消", null).show();
+            } catch (JSONException ignored) {
+                // Unexpected output from an untrusted page cannot create a download.
+            }
+        });
+    }
+
+    boolean isFavorite(String rawUrl) {
+        String url = BrowserActionPolicy.bookmarkUrl(rawUrl);
+        return url != null && readBookmarks().containsKey(url);
+    }
+
+    void toggleFavorite(String rawUrl, String rawTitle, Runnable changed) {
+        String url = BrowserActionPolicy.bookmarkUrl(rawUrl);
+        if (url == null) { toast("先打开一个 HTTPS 网页"); return; }
+        Map<String, String> items = readBookmarks();
+        boolean removing = items.containsKey(url);
+        if (removing) items.remove(url);
+        else {
+            if (items.size() >= MAX_BOOKMARKS) { toast("收藏已满，请先移除不需要的网址"); return; }
+            String title = BrowserActionPolicy.label(rawTitle);
+            items.put(url, title.isEmpty() ? URI.create(url).getHost() : title);
+        }
+        writeBookmarks(items);
+        toast(removing ? "已取消收藏" : "已收藏当前网页");
+        changed.run();
+    }
+
+    void showFavorites(Consumer<String> open, Runnable changed) {
+        Map<String, String> items = readBookmarks();
+        if (items.isEmpty()) {
+            new AlertDialog.Builder(activity).setTitle("网址收藏").setMessage("打开网页后，点星标即可收藏当前网址。")
+                .setPositiveButton("好", null).show();
+            return;
+        }
+        List<String> urls = new ArrayList<>(items.keySet());
+        java.util.Collections.reverse(urls);
+        String[] display = new String[urls.size()];
+        for (int i = 0; i < display.length; i++) {
+            String url = urls.get(i);
+            display[i] = items.get(url) + "  ·  " + URI.create(url).getHost();
+        }
+        new AlertDialog.Builder(activity).setTitle("网址收藏 · " + display.length)
+            .setItems(display, (dialog, index) -> favoriteActions(urls.get(index), items.get(urls.get(index)), open, changed))
+            .setNegativeButton("完成", null).show();
+    }
+
+    private void favoriteActions(String url, String name, Consumer<String> open, Runnable changed) {
+        new AlertDialog.Builder(activity).setTitle(name).setItems(new String[]{"打开网址", "重命名收藏", "移除收藏"},
+            (dialog, index) -> {
+                if (index == 0) open.accept(url);
+                else if (index == 1) renameFavorite(url, name, changed);
+                else new AlertDialog.Builder(activity).setTitle("移除收藏？")
+                    .setMessage(name)
+                    .setPositiveButton("移除", (d, i) -> {
+                        Map<String, String> items = readBookmarks();
+                        items.remove(url);
+                        writeBookmarks(items);
+                        changed.run();
+                    }).setNegativeButton("取消", null).show();
+            }).setNegativeButton("返回收藏", (dialog, index) -> showFavorites(open, changed)).show();
+    }
+
+    private void renameFavorite(String url, String name, Runnable changed) {
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
+        input.setHint("收藏名称");
+        input.setText(name);
+        input.setSelectAllOnFocus(true);
+        final AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("重命名收藏").setView(input)
+            .setPositiveButton("保存", null).setNegativeButton("取消", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String label = BrowserActionPolicy.label(input.getText().toString());
+            if (label.isEmpty()) { input.setError("请输入名称"); return; }
+            Map<String, String> items = readBookmarks();
+            if (items.containsKey(url)) {
+                items.put(url, label);
+                writeBookmarks(items);
+                changed.run();
+                toast("收藏名称已更新");
+            }
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    private Map<String, String> readBookmarks() {
+        Map<String, String> result = new LinkedHashMap<>();
+        try {
+            JSONArray values = new JSONArray(prefs.getString(BOOKMARKS, "[]"));
+            for (int i = 0; i < Math.min(values.length(), MAX_BOOKMARKS); i++) {
+                JSONObject entry = values.optJSONObject(i);
+                if (entry == null) continue;
+                String url = BrowserActionPolicy.bookmarkUrl(entry.optString("url"));
+                if (url == null) continue;
+                String label = BrowserActionPolicy.label(entry.optString("title"));
+                result.put(url, label.isEmpty() ? URI.create(url).getHost() : label);
+            }
+        } catch (JSONException ignored) { }
+        return result;
+    }
+
+    private void writeBookmarks(Map<String, String> bookmarks) {
+        JSONArray values = new JSONArray();
+        try {
+            for (Map.Entry<String, String> item : bookmarks.entrySet()) {
+                values.put(new JSONObject().put("url", item.getKey()).put("title", item.getValue()));
+            }
+            prefs.edit().putString(BOOKMARKS, values.toString()).apply();
+        } catch (JSONException ignored) { }
+    }
+
+    private void toast(String message) { Toast.makeText(activity, message, Toast.LENGTH_SHORT).show(); }
+
+    private static final class Source {
+        final URI url;
+        final String mime;
+        final String label;
+        Source(URI url, String mime, String label) { this.url = url; this.mime = mime; this.label = label; }
+    }
+}
+
+/** Deterministic browser-only trust rules. No Android dependency for tests. */
+final class BrowserActionPolicy {
+    private BrowserActionPolicy() {}
+
+    static String bookmarkUrl(String raw) {
+        URI u = Policy.https(raw);
+        if (u == null || Policy.isAd(u.getHost())) return null;
+        return "https://" + u.getHost().toLowerCase(Locale.ROOT) +
+            (u.getRawPath().isEmpty() ? "/" : u.getRawPath()) +
+            (u.getRawQuery() == null ? "" : "?" + u.getRawQuery()) +
+            (u.getRawFragment() == null ? "" : "#" + u.getRawFragment());
+    }
+
+    static URI media(String raw, String declared) {
+        URI u = Policy.https(raw);
+        if (u == null || Policy.isAd(u.getHost()) || format(u, declared) == null) return null;
+        String s = u.toString();
+        if (u.getRawFragment() != null) s = s.substring(0, s.lastIndexOf('#'));
+        // Normalize for Android DownloadManager without decoding or touching signed query parameters.
+        return URI.create("https" + s.substring(s.indexOf(':')));
+    }
+
+    static String format(URI u, String declared) {
+        String path = u.getPath().toLowerCase(Locale.ROOT);
+        String mime = declared == null ? "" : declared.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+        if (path.matches(".*[.](m3u8?|mpd|m4s|ism[lv]?|ts|f4m)(/.*)?$") ||
+            mime.contains("mpegurl") || mime.contains("dash") || mime.contains("smoothstream")) return null;
+        boolean unspecified = mime.isEmpty() || mime.equals("application/octet-stream");
+        if (path.endsWith(".mp4")) return unspecified || mime.equals("video/mp4") ? "video/mp4" : null;
+        if (path.endsWith(".webm")) return unspecified || mime.equals("video/webm") ? "video/webm" : null;
+        return mime.equals("video/mp4") || mime.equals("video/webm") ? mime : null;
+    }
+
+    static String label(String value) {
+        if (value == null) return "";
+        String safe = value.replaceAll("[\\p{Cntrl}\\p{Cf}]", " ").replaceAll("\\s+", " ").trim();
+        int n = safe.codePointCount(0, safe.length());
+        return n <= 80 ? safe : safe.substring(0, safe.offsetByCodePoints(0, 80));
+    }
+
+    /** Coordinates are relative to the WebView width, then projected to the visual viewport. */
+    static String inspectScript(float horizontal, float vertical) {
+        if (!Float.isFinite(horizontal) || !Float.isFinite(vertical) ||
+            horizontal < 0 || horizontal > 1 || vertical < 0 || vertical > 20) return "null";
+        return "(function(){'use strict';"
+            + "const vv=window.visualViewport,w=vv?vv.width:window.innerWidth;"
+            + "const x=" + horizontal + "*w+(vv?vv.offsetLeft:0),y=" + vertical + "*w+(vv?vv.offsetTop:0);"
+            + "const t=document.elementFromPoint(x,y);"
+            + "if(!t||t.closest('input,textarea,select,[contenteditable=true]'))return null;"
+            + "const anchor=t.closest('a[href]');"
+            + "let v=t.closest('video');"
+            + "if(!v&&anchor){const within=anchor.querySelectorAll('video');"
+            + "if(within.length===1)v=within[0];}"
+            + "const mediaLink=anchor&&(/\\.(mp4|webm)$/i.test(new URL(anchor.href).pathname)||"
+            + "/^video\\/(mp4|webm)(;|$)/i.test(anchor.getAttribute('type')||''));"
+            + "const hint=t.closest('[itemprop=video],[itemtype$=VideoObject],[data-video-id]');"
+            + "if(!v&&!mediaLink&&!hint)return null;"
+            + "if(v&&v.mediaKeys)return {video:true,sources:[]};"
+            + "const out=[],seen=new Set();"
+            + "function add(url,mime,label,current){if(!url||url.length>8192||mime.length>128||seen.has(url)||out.length>=12)return;"
+            + "seen.add(url);out.push({url:url,mime:mime,label:String(label||'').slice(0,160),current:current});}"
+            + "function quality(el){const h=(el.getAttribute('data-height')||'').trim();"
+            + "return /^\\d{2,4}$/.test(h)?h+'p':(el.getAttribute('label')||el.getAttribute('data-quality')||'');}"
+            + "if(v){const all=Array.from(v.querySelectorAll('source[src]')).slice(0,12);"
+            + "const selected=all.find(s=>s.src===v.currentSrc);"
+            + "if(v.currentSrc){const rendered=v.readyState>=1&&v.videoHeight?v.videoHeight+'p':'';"
+            + "add(v.currentSrc,selected?(selected.type||''):(v.src===v.currentSrc?(v.getAttribute('type')||''):''),"
+            + "rendered||(selected?quality(selected):quality(v)),true);}"
+            + "if(v.getAttribute('src'))add(v.src,v.getAttribute('type')||'',quality(v),false);"
+            + "all.forEach(s=>add(s.src,s.type||'',quality(s),false));}"
+            + "if(mediaLink)add(anchor.href,anchor.getAttribute('type')||'',quality(anchor),!v);"
+            + "return {video:true,sources:out};})()";
+    }
+}

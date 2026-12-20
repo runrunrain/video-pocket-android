@@ -39,6 +39,8 @@ public final class MainActivity extends Activity {
     private boolean loading, failedLoad, resetHistory;
     private String currentAddress="", failedAddress="";
     private AppUpdater updater;
+    private BrowserActions browserActions;
+    private Button favoriteToggle;
     private ScrollView offlineScroll;
     private boolean localFullscreen, prepared, seeking;
     private LinearLayout playerControls;
@@ -58,6 +60,7 @@ public final class MainActivity extends Activity {
     private volatile String scope;
     private DownloadManager dm;
     private SharedPreferences prefs;
+    private VideoCatalog catalog;
     private String screen="";
     private boolean savingSample;
     private View customVideo;
@@ -73,6 +76,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs=getSharedPreferences("video_pocket", MODE_PRIVATE);
+        catalog=new VideoCatalog(prefs);
         dm=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
         blockAds=prefs.getBoolean("blockAds",true);
         root=column(); root.setBackgroundColor(BG);
@@ -87,6 +91,7 @@ public final class MainActivity extends Activity {
             return insets;
         });
         setContentView(root);
+        browserActions=new BrowserActions(this);
         showBrowser();
         updater=new AppUpdater(this);
         updater.check(false);
@@ -146,6 +151,12 @@ public final class MainActivity extends Activity {
         TextView name=title("browser".equals(page)?"视频口袋":heading,"play".equals(page)?18:23);
         name.setSingleLine();name.setEllipsize(TextUtils.TruncateAt.END);
         bar.addView(name,new LinearLayout.LayoutParams(0,dp(44),1));name.setGravity(Gravity.CENTER_VERTICAL);
+        if("browser".equals(page)){
+            favoriteToggle=browserAction("☆","收藏当前网址",this::toggleCurrentFavorite);
+            bar.addView(favoriteToggle);
+            bar.addView(action("收藏",ACCENT,Color.TRANSPARENT,0,
+                ()->browserActions.showFavorites(this::loadSite,this::refreshBrowser)));
+        }
         chrome.addView(bar);root.addView(chrome);
         body=column();root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
         dock=row();dock.setPadding(dp(12),dp(5),dp(12),dp(7));dock.setBackgroundColor(BG);
@@ -253,6 +264,20 @@ public final class MainActivity extends Activity {
         if(errorPanel!=null)errorPanel.setVisibility(failedLoad?View.VISIBLE:View.GONE);
         if(web.getParent()==pageArea)web.setVisibility(showPage?View.VISIBLE:View.INVISIBLE);
         updateCounter();
+        String url=favoritePageUrl();
+        favoriteToggle.setEnabled(url!=null);favoriteToggle.setAlpha(url==null?0.4f:1f);
+        boolean saved=browserActions.isFavorite(url);
+        favoriteToggle.setText(saved?"★":"☆");
+        favoriteToggle.setContentDescription(saved?"取消收藏当前网址":"收藏当前网址");
+    }
+    private String favoritePageUrl(){
+        if(web==null||loading||failedLoad)return null;
+        URI page=Policy.https(web.getUrl());
+        return page!=null&&Policy.within(page.getHost(),scope)?page.toString():null;
+    }
+    private void toggleCurrentFavorite(){
+        String page=favoritePageUrl();
+        if(page!=null)browserActions.toggleFavorite(page,web.getTitle(),this::refreshBrowser);
     }
     private void updateCounter(){
         if(status!=null && "browser".equals(screen))status.setText(blockAds?
@@ -266,6 +291,7 @@ public final class MainActivity extends Activity {
         Switch toggle=new Switch(this);toggle.setText("拦截已知广告");toggle.setTextColor(FG);toggle.setMinHeight(dp(48));
         toggle.setShowText(false);toggle.setChecked(blockAds);add(browsing,toggle);
         add(browsing,label("仅拦截可识别的广告请求，不改变视频内容。",13,MUTE));
+        add(browsing,label("在网页内长按视频，再选保存；用浏览页的星标收藏网址。",13,MUTE));
         toggle.setOnCheckedChangeListener((view,on)->{
             blockAds=on;prefs.edit().putBoolean("blockAds",on).apply();blocked.set(0);
             if(web!=null&&scope!=null){loading=true;failedLoad=false;web.reload();}
@@ -281,6 +307,7 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("SetJavaScriptEnabled") private void makeWeb(){
         web=new WebView(this);web.setBackgroundColor(BG);
+        browserActions.install(web,this::proposeDownload);
         WebSettings ws=web.getSettings();
         ws.setJavaScriptEnabled(true);ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(false);ws.setAllowContentAccess(false);
@@ -356,7 +383,7 @@ public final class MainActivity extends Activity {
             }
             @Override public boolean onRenderProcessGone(WebView w,RenderProcessGoneDetail detail){
                 if(web==w){
-                    detach(w);w.destroy();web=null;loading=false;
+                    browserActions.detach(w);detach(w);w.destroy();web=null;loading=false;
                     failedLoad=scope!=null;failedAddress=currentAddress;
                     if("browser".equals(screen))showBrowser();
                 }
@@ -399,9 +426,95 @@ public final class MainActivity extends Activity {
     }
 
     private void proposeDownload(URI u,String mime){
-        new AlertDialog.Builder(this).setTitle("保存授权视频")
-            .setMessage("文件来源："+u.getHost()+"\n清晰度由这个链接决定，不会重新编码。只保存你有权下载的视频。确认保存吗？")
-            .setNegativeButton("取消",null).setPositiveButton("保存",(d,w)->enqueue(u,mime)).show();
+        if(!Policy.isDirectVideo(u,mime)){toast("此链接不是可直接保存的视频");return;}
+        chooseCategory("保存授权视频","文件来源："+u.getHost()+"\n清晰度由源文件决定。只保存你有权下载的视频。",
+            currentSaveCategory(),"保存",category->enqueue(u,mime,category));
+    }
+    private interface CategoryChoice { void choose(String id); }
+    private String currentSaveCategory(){
+        String filter=catalog.filter(catalog.categories());
+        return VideoCatalog.ALL.equals(filter)?VideoCatalog.NONE:filter;
+    }
+    private void chooseCategory(String heading,String message,String initial,String confirm,CategoryChoice done){
+        List<VideoCatalog.Category> categories=catalog.categories();
+        List<String> ids=new ArrayList<>(), names=new ArrayList<>();
+        ids.add(VideoCatalog.NONE);names.add("未分类");
+        for(VideoCatalog.Category c:categories){ids.add(c.id);names.add(c.name);}
+        LinearLayout content=column();content.setPadding(dp(20),0,dp(20),dp(8));
+        Spinner spinner=new Spinner(this);
+        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,names);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);spinner.setContentDescription("视频分类");
+        spinner.setSelection(Math.max(0,ids.indexOf(initial)));
+        content.addView(spinner,new LinearLayout.LayoutParams(-1,dp(50)));
+        Button create=action("＋  新建分类",ACCENT,CARD,BORDER,()->{});
+        add(content,create);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(heading)
+            .setMessage(message).setView(content).setNegativeButton("取消",null)
+            .setPositiveButton(confirm,(d,w)->done.choose(ids.get(Math.max(0,spinner.getSelectedItemPosition())))).create();
+        create.setOnClickListener(v->editCategory(null,id->{
+            dialog.dismiss();
+            chooseCategory(heading,message,id,confirm,done);
+        }));
+        dialog.show();
+    }
+    private interface NameChange { boolean save(String value); }
+    private void nameDialog(String heading,String value,int max,NameChange change){
+        EditText input=new EditText(this);input.setSingleLine();
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(max)});
+        input.setText(value);input.setSelectAllOnFocus(true);
+        LinearLayout container=column();container.setPadding(dp(20),dp(8),dp(20),0);
+        container.addView(input,new LinearLayout.LayoutParams(-1,dp(52)));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(heading).setView(container)
+            .setNegativeButton("取消",null).setPositiveButton("确定",null).create();
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(change.save(input.getText().toString()))dialog.dismiss();
+            else input.setError("名称不能为空、含控制符或与已有分类重名");
+        }));
+        dialog.show();
+    }
+    private void editCategory(VideoCatalog.Category category,CategoryChoice success){
+        nameDialog(category==null?"新建分类":"重命名分类",category==null?"":category.name,24,name->{
+            if(category==null){
+                String id=catalog.create(name);
+                if(id==null)return false;
+                success.choose(id);
+            }else{
+                if(!catalog.rename(category.id,name))return false;
+                success.choose(category.id);
+            }
+            return true;
+        });
+    }
+    private void filterCatalog(){
+        List<VideoCatalog.Category> categories=catalog.categories();
+        List<String> ids=new ArrayList<>(), labels=new ArrayList<>();
+        ids.add(VideoCatalog.ALL);labels.add("全部");
+        ids.add(VideoCatalog.NONE);labels.add("未分类");
+        for(VideoCatalog.Category c:categories){ids.add(c.id);labels.add(c.name);}
+        new AlertDialog.Builder(this).setTitle("按分类查看")
+            .setSingleChoiceItems(labels.toArray(new String[0]),ids.indexOf(catalog.filter(categories)),(d,i)->{
+                catalog.setFilter(ids.get(i));d.dismiss();offlineScroll=null;showOffline();
+            }).setNegativeButton("取消",null).show();
+    }
+    private void manageCategories(){
+        List<VideoCatalog.Category> categories=catalog.categories();
+        String[] rows=new String[categories.size()+1];
+        rows[0]="＋  新建分类";
+        for(int i=0;i<categories.size();i++)rows[i+1]=categories.get(i).name;
+        new AlertDialog.Builder(this).setTitle("管理分类").setItems(rows,(d,i)->{
+            if(i==0){editCategory(null,id->{showOffline();manageCategories();});return;}
+            VideoCatalog.Category category=categories.get(i-1);
+            new AlertDialog.Builder(this).setTitle(category.name)
+                .setItems(new String[]{"重命名分类","删除分类"},(item,action)->{
+                    if(action==0)editCategory(category,id->{showOffline();manageCategories();});
+                    else new AlertDialog.Builder(this).setTitle("删除分类？")
+                        .setMessage("「"+category.name+"」的视频会移到未分类，文件不会删除。")
+                        .setNegativeButton("取消",null).setPositiveButton("删除分类",(confirm,which)->{
+                            catalog.removeCategory(category.id);showOffline();manageCategories();
+                        }).show();
+                }).setNegativeButton("取消",null).show();
+        }).setNegativeButton("完成",null).show();
     }
     private void enterDownload(){
         EditText input=new EditText(this);input.setHint("https://…/video.mp4");input.setSingleLine();
@@ -415,7 +528,7 @@ public final class MainActivity extends Activity {
                 proposeDownload(u,null);
             }).show();
     }
-    private void enqueue(URI u,String mime){
+    private void enqueue(URI u,String mime,String category){
         String name=Policy.safeName(u,mime);
         try{
             DownloadManager.Request req=new DownloadManager.Request(Uri.parse(u.toString()));
@@ -425,7 +538,7 @@ public final class MainActivity extends Activity {
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalFilesDir(this,Environment.DIRECTORY_MOVIES,System.currentTimeMillis()+"-"+name);
             long id=dm.enqueue(req);
-            prefs.edit().putString("download:"+id,name).apply();
+            catalog.addDownload("download:"+id,name,category);
             if("offline".equals(screen))showOffline();
             toast("已加入后台下载");
         }catch(RuntimeException ex){toast("无法启动下载");}
@@ -441,16 +554,30 @@ public final class MainActivity extends Activity {
         Button link=action("＋  添加视频直链",ACCENT,CARD,BORDER,this::enterDownload);add(intro,link);
         Button sample=action(savingSample?"正在保存样片…":"选择样片清晰度",MUTE,CARD,0,this::pickSample);
         sample.setEnabled(!savingSample);add(intro,sample);add(list,intro);
+        List<VideoCatalog.Category> categories=catalog.categories();
+        String filter=catalog.filter(categories);
         space(list,4);add(list,title("本地视频",18));
+        LinearLayout filters=row();
+        Button filterButton=action("分类 · "+catalog.categoryLabel(filter,categories),ACCENT,CARD,BORDER,this::filterCatalog);
+        filterButton.setSingleLine();filterButton.setEllipsize(TextUtils.TruncateAt.END);
+        weight(filters,filterButton);gap(filters,8);
+        weight(filters,action("管理分类",MUTE,CARD,BORDER,this::manageCategories));
+        add(list,filters);
         File[] samples=getFilesDir().listFiles((d,n)->n.matches("sample-(360p|720p|1080p)\\.mp4"));
         boolean any=false,pending=false;
         if(samples!=null){
             Arrays.sort(samples);
             for(File f:samples){
-                any=true; String name="授权测试样片 · "+f.getName().substring(7,f.getName().length()-4);
-                item(list,name,size(f.length()),()->play(Uri.fromFile(f),name),()->askDelete(name,()->{
-                    if(!f.delete())toast("文件未能删除");showOffline();
-                }),"删除");
+                String key="sample:"+f.getName();
+                String category=catalog.category(key,categories);
+                if(!VideoCatalog.includes(filter,category))continue;
+                any=true;
+                String name=catalog.title(key,"授权测试样片 · "+f.getName().substring(7,f.getName().length()-4));
+                item(list,key,name,size(f.length()),category,categories,()->play(Uri.fromFile(f),name),()->{
+                    if(!f.delete())toast("文件未能删除");
+                    else catalog.removeVideo(key);
+                    showOffline();
+                },"删除");
             }
         }
         TreeMap<Long,String> downloads=new TreeMap<>(Collections.reverseOrder());
@@ -461,10 +588,14 @@ public final class MainActivity extends Activity {
             }
         }
         for(Map.Entry<Long,String> entry:downloads.entrySet()){
-            long id=entry.getKey();String name=entry.getValue();
+            long id=entry.getKey();String key="download:"+id;
+            String category=catalog.category(key,categories);
+            if(!VideoCatalog.includes(filter,category))continue;
+            String name=catalog.title(key,entry.getValue());
             try(Cursor c=dm.query(new DownloadManager.Query().setFilterById(id))){
-                if(c==null || !c.moveToFirst()){
-                    prefs.edit().remove("download:"+id).apply();continue;
+                if(c==null)continue;
+                if(!c.moveToFirst()){
+                    catalog.removeVideo(key);continue;
                 }
                 any=true;
                 int state=c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
@@ -478,26 +609,39 @@ public final class MainActivity extends Activity {
                 }else if(state==DownloadManager.STATUS_FAILED){
                     note="下载失败";
                 }else{
-                    pending=true;remove="取消";
+                    pending=true;remove="取消下载";
                     note=(state==DownloadManager.STATUS_PAUSED?"等待中":"下载中")+" · "+size(done)+(total>0?" / "+size(total):"");
                 }
-                item(list,name,note,open,()->askDelete(name,()->{
-                    dm.remove(id);prefs.edit().remove("download:"+id).apply();showOffline();
-                }),remove);
+                item(list,key,name,note,category,categories,open,()->{
+                    try{dm.remove(id);catalog.removeVideo(key);}
+                    catch(RuntimeException ex){toast("未能移除该下载");}
+                    showOffline();
+                },remove);
             }catch(RuntimeException ex){any=true;add(list,label(name+" · 无法查询",14,MUTE));}
         }
-        if(!any)add(list,label("还没有本地视频。可以先保存一份样片。",14,MUTE));
+        if(!any)add(list,label(VideoCatalog.ALL.equals(filter)?"还没有本地视频。可以先保存一份样片。":"此分类暂时没有视频。",14,MUTE));
         add(list,label("文件保存在本应用的本地目录，卸载应用会删除。",12,MUTE));
         ScrollView restore=offlineScroll; if(previous>0)restore.post(()->restore.scrollTo(0,previous));
         if(pending && !isFinishing())ui.postDelayed(refresh,2500);
     }
-    private void item(LinearLayout list,String name,String detail,Runnable open,Runnable delete,String removeLabel){
+    private void item(LinearLayout list,String key,String name,String detail,String category,List<VideoCatalog.Category> categories,
+                      Runnable open,Runnable remove,String removeLabel){
         LinearLayout panel=card();
         TextView nameView=title(name,15);nameView.setMaxLines(2);nameView.setEllipsize(TextUtils.TruncateAt.END);
-        add(panel,nameView);add(panel,label(detail,13,MUTE));
+        add(panel,nameView);add(panel,label(detail+"  ·  "+catalog.categoryLabel(category,categories),13,MUTE));
         LinearLayout actions=row();
         if(open!=null){weight(actions,action("播放",ACCENT,CARD,BORDER,open));gap(actions,8);}
-        weight(actions,action(removeLabel,MUTE,CARD,0,delete));add(panel,actions);add(list,panel);
+        weight(actions,action("管理",MUTE,CARD,0,()->new AlertDialog.Builder(this).setTitle(name)
+            .setItems(new String[]{"移动分类","重命名视频",removeLabel},(d,choice)->{
+                if(choice==0)chooseCategory("移动分类","选择「"+name+"」的新分类。",category,"移动",id->{
+                    catalog.move(key,id);showOffline();
+                });
+                else if(choice==1)nameDialog("重命名视频",name,80,updated->{
+                    if(!catalog.renameVideo(key,updated))return false;
+                    showOffline();return true;
+                });
+                else askDelete(name,remove);
+            }).setNegativeButton("取消",null).show()));add(panel,actions);add(list,panel);
     }
     private void askDelete(String name,Runnable remove){
         new AlertDialog.Builder(this).setTitle("移除本地项目？").setMessage(name)
@@ -505,9 +649,13 @@ public final class MainActivity extends Activity {
     }
     private void pickSample(){
         if(savingSample)return;
-        new AlertDialog.Builder(this).setTitle("选择要保存的清晰度").setItems(QUALITIES,(d,i)->copySample(QUALITIES[i])).show();
+        new AlertDialog.Builder(this).setTitle("选择要保存的清晰度").setItems(QUALITIES,(d,i)->{
+            String quality=QUALITIES[i];
+            chooseCategory("保存 "+quality+" 样片","选择分类后将样片保存到本地，无需联网。",
+                currentSaveCategory(),"保存",id->copySample(quality,id));
+        }).show();
     }
-    private void copySample(String quality){
+    private void copySample(String quality,String category){
         savingSample=true;showOffline();
         worker.execute(()->{
             String name="sample-"+quality+".mp4";
@@ -523,6 +671,7 @@ public final class MainActivity extends Activity {
                 ok=temp.renameTo(out);
             }catch(IOException ignored){}finally{if(temp!=null && temp.exists())temp.delete();}
             final boolean saved=ok;
+            if(saved)catalog.move("sample:"+name,category);
             ui.post(()->{
                 if(isDestroyed())return;
                 savingSample=false;
@@ -618,6 +767,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){if(web!=null)web.onPause();if(player!=null)player.pause();super.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null&&"browser".equals(screen))web.onResume();}
     @Override protected void onDestroy(){
+        if(browserActions!=null)browserActions.destroy();
         if(updater!=null)updater.destroy();
         ui.removeCallbacksAndMessages(null);worker.shutdown();
         if(player!=null)player.stopPlayback();if(web!=null){detach(web);web.destroy();}

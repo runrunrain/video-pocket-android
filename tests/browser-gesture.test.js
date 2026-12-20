@@ -1,0 +1,45 @@
+/* Run: java -cp <production-and-tests-classpath> com.dot.videopocket.BrowserActionsTest --emit-script | node tests/browser-gesture.test.js */
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(0, 'utf8');
+const none = {closest: () => null};
+const makeSource = (src, type, attrs = {}) => ({src, type, getAttribute: key => attrs[key] || null});
+const primary = makeSource('https://cdn.example.org/asset?id=abc', 'video/mp4');
+const alternative = makeSource('https://cdn.example.org/720.webp', 'video/webm', {'data-height': '720'});
+const video = {
+  getAttribute: k => k === 'src' ? null : '',
+  currentSrc: primary.src,
+  videoHeight: 1080,
+  readyState: 2,
+  mediaKeys: null,
+  querySelectorAll: () => [alternative, primary],
+};
+function run(target, v = {width: 300, offsetLeft: 12, offsetTop: 17}) {
+  const context = {
+    URL,
+    window: {innerWidth: 300, visualViewport: v},
+    document: {elementFromPoint: (x,y) => {
+      assert.equal(x, v ? 87 : 75);
+      assert.equal(y, v ? 167 : 150);
+      return target;
+    }},
+  };
+  return JSON.parse(JSON.stringify(vm.runInNewContext(source, context)));
+}
+const hitVideo = {closest: k => k === 'video' ? video : null};
+assert.deepEqual(run(hitVideo), {video: true, sources: [
+  {url: primary.src, mime: 'video/mp4', label: '1080p', current: true},
+  {url: alternative.src, mime: 'video/webm', label: '720p', current: false},
+]});
+assert.equal(run(none), null);
+assert.equal(run({closest: k => k.includes('input') ? {} : video}), null);
+const link = {href: 'https://example.org/a.mp4', getAttribute: () => null, querySelectorAll: () => []};
+assert.deepEqual(run({closest: k => k === 'a[href]' ? link : null}, null), {
+  video: true, sources: [{url: link.href, mime: '', label: '', current: true}],
+});
+assert.deepEqual(run({closest: k => k.includes('data-video-id') ? {} : null}), {video: true, sources: []});
+video.mediaKeys = {};
+assert.deepEqual(run(hitVideo), {video: true, sources: []});
+console.log('6 actual browser long-press DOM fixture checks passed');
