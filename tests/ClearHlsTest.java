@@ -102,7 +102,8 @@ public final class ClearHlsTest {
         rejects(()->ClearHls.media(BASE,MEDIA+"other.m4s\n"),"trailing media after ENDLIST");
         rejects(()->ClearHls.media(BASE,MEDIA.replace("#EXTM3U","#EXTXYZZ")),"wrong format");
         rejects(()->ClearHls.media(BASE,MEDIA.replace("VERSION:7","VERSION:2")),"missing fMP4 protocol level");
-        rejects(()->ClearHls.media(BASE,MEDIA.replace("VERSION:7","VERSION:8")),"unknown protocol level");
+        check(ClearHls.media(BASE,MEDIA.replace("VERSION:7","VERSION:8")).segments.size()==2,"higher version with supported features");
+        rejects(()->ClearHls.media(BASE,MEDIA.replace("VERSION:7","VERSION:100")),"invalid protocol level");
         rejects(()->ClearHls.media(BASE,MEDIA.replace("segment0.m4s","segment0.m4s\u0000")),"control character");
 
         // MPEG-TS VOD as shipped by large tube sites: one master per quality, TS segments, no map.
@@ -121,7 +122,9 @@ public final class ClearHlsTest {
         check(ts.segments.get(0).equals(TS_BASE.resolve("seg-1-v1-a1.ts?validto=2")),"TS segment query kept");
         check(ClearHls.media(TS_BASE,TS_MEDIA.replace("#EXT-X-VERSION:3\n","")).container.equals(ClearHls.TS),"TS without protocol level");
         check(ClearHls.media(TS_BASE,TS_MEDIA.replace("#EXT-X-ALLOW-CACHE:YES\n","#EXT-X-ALLOW-CACHE:NO\n")).segments.size()==3,"cache flag off");
-        rejects(()->ClearHls.media(TS_BASE,TS_MEDIA.replace("VERSION:3","VERSION:6")),"TS needs protocol level 5 or lower");
+        check(ClearHls.media(TS_BASE,TS_MEDIA.replace("VERSION:3","VERSION:6")).container.equals(ClearHls.TS),"TS version 6");
+        check(ClearHls.media(TS_BASE,"\uFEFF"+TS_MEDIA.replace("#EXTINF:7.040,","#EXT-X-PROGRAM-DATE-TIME:2025-01-01T00:00:00Z\n#EXTINF:7.040, \n#EXT-X-BITRATE:2000")).segments.size()==3,"BOM, timestamps and bitrate");
+        check(ClearHls.variants(BASE,MASTER+"#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"preview.m3u8\"\n").size()==2,"ignore preview playlist");
         rejects(()->ClearHls.media(TS_BASE,TS_MEDIA.replace("ALLOW-CACHE:YES","ALLOW-CACHE:MAYBE")),"invalid cache flag");
         rejects(()->ClearHls.media(TS_BASE,TS_MEDIA.replace("#EXTINF:8.542,","#EXT-X-DISCONTINUITY\n#EXTINF:8.542,")),"TS discontinuity");
         rejects(()->ClearHls.media(TS_BASE,TS_MEDIA.replace("#EXTINF:8.542,","#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:8.542,")),"TS with key");

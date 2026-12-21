@@ -59,8 +59,7 @@ final class OfflineAuthorization {
                     try{
                         JSONObject response=new JSONObject(data);
                         int status=response.optInt("status",0);
-                        if(status==401){failed.accept("请先在网站登录，再重新保存");return;}
-                        if(status==403){failed.accept("网站未授权离线保存");return;}
+                        if(status>=100&&status<=599&&status!=200){failed.accept(DownloadFailure.http(status));return;}
                         JSONObject grant=response.optJSONObject("grant");
                         if(status!=200||grant==null){failed.accept("网站未返回可用的离线授权");return;}
                         Object bytes=grant.opt("bytes");

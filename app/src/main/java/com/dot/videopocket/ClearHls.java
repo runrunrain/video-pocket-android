@@ -45,9 +45,15 @@ final class ClearHls {
         /** Sum of the segment durations in seconds. */
         final double durationSeconds;
         final List<URI> segments;
-        Plan(URI initialization,String container,double durationSeconds,List<URI> segments){
-            this.initialization=initialization;this.container=container;this.durationSeconds=durationSeconds;
+        /** Duration of each entry in {@link #segments}, from its #EXTINF, for playback pacing. */
+        final double[] durations;
+        Plan(URI initialization,String container,List<Double> durations,List<URI> segments){
+            this.initialization=initialization;this.container=container;
             this.segments=Collections.unmodifiableList(new ArrayList<>(segments));
+            this.durations=new double[durations.size()];
+            double total=0;
+            for(int i=0;i<this.durations.length;i++){total+=durations.get(i);this.durations[i]=durations.get(i);}
+            durationSeconds=total;
         }
     }
 
@@ -104,6 +110,10 @@ final class ClearHls {
                 unique(tags,"version");
                 parseInteger(value(line),1,99);
             }else if(line.equals("#EXT-X-INDEPENDENT-SEGMENTS"))unique(tags,"independent");
+            else if(line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")||line.startsWith("#EXT-X-SESSION-DATA:")){
+                // Optional preview and descriptive metadata. Never fetch these references.
+                continue;
+            }
             else throw unsupported("Unsupported master playlist");
         }
         if(pending!=null||result.isEmpty())throw unsupported("Variant URI is missing");
@@ -118,9 +128,10 @@ final class ClearHls {
         URI init=null;
         boolean end=false;
         int target=0,version=0;
-        double duration=0,total=0;
+        double duration=0;
         Set<String> tags=new HashSet<>();
         List<URI> segments=new ArrayList<>();
+        List<Double> durations=new ArrayList<>();
         Set<URI> seen=new HashSet<>();
         for(String line:rows){
             if(end)throw unsupported("Unexpected content after end of VOD");
@@ -130,14 +141,14 @@ final class ClearHls {
                 if(segments.size()==MAX_SEGMENTS||!seen.add(segment)||segment.equals(init)||segment.equals(uri))
                     throw unsupported("Repeated or excessive segment URIs");
                 segments.add(segment);
-                total+=duration;
+                durations.add(duration);
                 duration=0;
                 continue;
             }
             if(line.equals("#EXT-X-ENDLIST"))end=true;
             else if(line.startsWith("#EXT-X-VERSION:")){
                 unique(tags,"version");
-                version=(int)parseInteger(value(line),1,7);
+                version=(int)parseInteger(value(line),1,99);
             }else if(line.equals("#EXT-X-INDEPENDENT-SEGMENTS"))unique(tags,"independent");
             else if(line.startsWith("#EXT-X-TARGETDURATION:")){
                 unique(tags,"target duration");
@@ -171,11 +182,16 @@ final class ClearHls {
         if(!end||segments.isEmpty()||duration>0)
             throw unsupported("Expected a complete VOD playlist");
         if(init==null){
-            if(version>5)throw unsupported("MPEG-TS requires protocol level 5 or lower");
-            return new Plan(null,TS,total,segments);
+            // The version alone doesn't identify a container. Still verify TS packet sync on download.
+            for(URI segment:segments){
+                String path=segment.getPath().toLowerCase(Locale.ROOT);
+                if(path.endsWith(".m4s")||path.endsWith(".cmfv")||path.endsWith(".cmfa"))
+                    throw unsupported("Missing initialization map");
+            }
+            return new Plan(null,TS,durations,segments);
         }
         if(version<6)throw unsupported("Expected the fMP4 protocol level");
-        return new Plan(init,FMP4,total,segments);
+        return new Plan(init,FMP4,durations,segments);
     }
 
     private static boolean isAllowed(URI uri){
@@ -186,11 +202,15 @@ final class ClearHls {
     private static List<String> lines(URI uri,String text) throws IOException{
         if(!isAllowed(uri)||text==null||text.length()>MAX_MANIFEST_BYTES)
             throw unsupported("Invalid playlist");
+        if(text.startsWith("\uFEFF"))text=text.substring(1);
         String[] raw=text.split("\\r?\\n",-1);
         if(raw.length==0||!raw[0].equals("#EXTM3U"))throw unsupported("Missing HLS header");
         List<String> result=new ArrayList<>();
         for(int i=1;i<raw.length;i++){
             String line=raw[i];
+            int last=line.length();
+            while(last>0&&(line.charAt(last-1)==' '||line.charAt(last-1)=='\t'))last--;
+            line=line.substring(0,last);
             if(line.isEmpty())continue;
             if(!line.equals(line.trim())||line.length()>8192)throw unsupported("Invalid playlist line");
             for(int j=0;j<line.length();j++)if(Character.isISOControl(line.charAt(j)))
@@ -200,6 +220,9 @@ final class ClearHls {
             if(line.regionMatches(true,0,"#EXT-X-KEY",0,10)
                 ||line.regionMatches(true,0,"#EXT-X-SESSION-KEY",0,18))
                 throw unsupported("Key tags are not supported");
+            // Presentation hints do not change which bytes make up a complete offline file.
+            if(line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")||line.startsWith("#EXT-X-START:")
+                    ||line.startsWith("#EXT-X-BITRATE:"))continue;
             result.add(line);
         }
         return result;
@@ -278,5 +301,5 @@ final class ClearHls {
         if(!tags.add(tag))throw unsupported("Repeated playlist tag");
     }
 
-    private static IOException unsupported(String message){return new IOException(message);}
+    private static IOException unsupported(String message){return DownloadFailure.playlist(message);}
 }

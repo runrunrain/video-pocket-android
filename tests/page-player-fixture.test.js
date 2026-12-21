@@ -50,6 +50,20 @@ function run({target, videos = [], flashvars = definitions, title = 'Example Vid
   return JSON.parse(JSON.stringify(vm.runInNewContext(source, {URL, window, document})));
 }
 const overlay = {closest: () => null};
+// A lazy player can expose an offline endpoint before it starts playback.
+// It must win over the page's independent HLS and MP4 definitions in both modes.
+const lazy = element({rect: visible});
+lazy.getAttribute = key => key === 'data-offline-endpoint' ? '/api/offline/42' : null;
+assert.deepEqual(run({target: overlay, videos: [lazy]}), {video: true, offline: '/api/offline/42'});
+if (!pageWideRun()) {
+  const small = element({rect:{left:0,right:200,width:200,height:100,top:140,bottom:240}});
+  small.getAttribute=lazy.getAttribute;
+  const other = element({src:master(720),rect:{left:0,right:360,width:360,height:200,top:300,bottom:500}});
+  assert.deepEqual(run({target:overlay,videos:[other,small]}),{video:true,offline:'/api/offline/42'});
+}
+const file = {src:'https://cdn.example.com/video.webm',type:'video/webm',getAttribute:()=>null};
+const childOnly = element({rect:visible,sources:[file]});
+assert.equal(run({target:overlay,videos:[childOnly],flashvars:null}).sources[0].url,file.src);
 const hls = 'application/vnd.apple.mpegurl';
 const expected = [
   {url: master(720), mime: '', label: '720p', current: true},
@@ -87,8 +101,8 @@ assert.deepEqual(result.sources, expected);
 
 // Protected playback never yields sources, even when the page declares them (press on the element or on chrome).
 const locked = element({height: 720, src: master(720), keys: {}, rect: visible});
-assert.deepEqual(run({target: {closest: sel => sel === 'video' ? locked : null}, videos: [locked]}), {video: true, sources: []});
-assert.deepEqual(run({target: overlay, videos: [locked]}), {video: true, sources: []});
+assert.deepEqual(run({target: {closest: sel => sel === 'video' ? locked : null}, videos: [locked]}), {video: true, protectedMedia: true, sources: []});
+assert.deepEqual(run({target: overlay, videos: [locked]}), {video: true, protectedMedia: true, sources: []});
 
 // The title prefers the Open Graph title; unusual global names and malformed entries are ignored.
 assert.equal(run({target: overlay, meta: {content: 'OG Title'}}).title, 'OG Title');
@@ -103,7 +117,7 @@ assert.deepEqual(run({target: overlay, flashvars: [{format: 'mp4', quality: '108
 // player fallback or definition list, so a press on the element equals a press anywhere.
 if (pageWideRun()) {
   assert.deepEqual(run({target: hit, videos: [playing]}).sources, expected);
-  assert.deepEqual(run({target: hit, videos: [locked]}), {video: true, sources: []});
+  assert.deepEqual(run({target: hit, videos: [locked]}), {video: true, protectedMedia: true, sources: []});
   console.log('page player definition fixture checks passed (page-wide mode)');
 } else {
   console.log('13 page player definition fixture checks passed');

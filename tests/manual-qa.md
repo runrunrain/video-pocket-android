@@ -31,6 +31,15 @@
 - 试着取消、断网、返回 404、提供截断的段。应失败或取消，片库中不能出现半成品。
 - 加密清单、跨域分段（应能缓存，见下节）、直播、分离音轨、仅有 blob 地址、不提供公开链接的页面：加密、直播、分离音轨与 blob 地址应给出不支持的提示。原有 MP4/WebM 保存照常。
 
+## HLS 请求特征（服务端识别验证）
+
+- 新装应用不改动设置，默认显示「完全伪装（默认）」。设置中选择六个档位，退出应用重进，确认选择保留；只影响新加入的任务，进行中的任务不变。
+- 默认档位下先在浏览页打开一个会写 Cookie 的 HTTPS 站点并登录或停留，再保存其 HLS：服务端日志中的清单与分段请求应带安卓 Chrome 的 UA、`sec-ch-ua-mobile: ?1`、`sec-ch-ua-platform: "Android"`、`Sec-Fetch-*`，跨源时带 Origin，且 Cookie 与该站点网页请求的 Cookie 一致；跳转后的分段请求应带跳转目标主机的 Cookie。同源站点的请求 Referer 应为完整页面地址（不含 `#` 后内容）。
+- 同一清单切换到「应用标识」再保存一次：User-Agent 为 `VideoPocket-Android-HLS`、不带任何 Cookie、每个分段一次新连接、分段以最大速度连续请求。切到「Chrome 桌面版」：带 `Sec-Fetch-*`、`Origin` 与 `sec-ch-ua`，分段复用同一连接，先连续取片再按播放节奏请求，但不带 Cookie。
+- 选「Safari iOS」保存 TS 点播：首个分段应先出现一次 `Range: bytes=0-1` 的 206 探测，再以 `bytes=0-` 取完整分段；服务器忽略 Range 返回 200 时应提示失败而不是保存错误内容。
+- 缓冲档位下用 1 分钟以内的短样片验收，长视频的缓存耗时接近播放时长；默认档位的清单跳转与首段之间应能看到数十到数百毫秒的间隔。
+- 对照 [docs/hls-client-profile.md](../docs/hls-client-profile.md) 的矩阵逐条核对服务端日志，记录命中的规则与未命中的缺口。
+
 ## v0.3.1：公开 TS 分段点播与清晰度选择
 
 - 验收地址：`https://cn.pornhub.com/view_video.php?viewkey=6b0dba98468e2`。页面为播放器声明 240p/480p/720p/1080p 四档 HLS，MPEG-TS 分段，需 Referer，令牌约两小时有效。

@@ -99,32 +99,41 @@ final class BrowserActions {
     /** Long press at a point on the page: the element under the finger decides what is offered. */
     void inspectVideo(WebView view, Save save, float x, float y, long ticket) {
         if (!active(view) || view.getWidth() <= 0) return;
-        evaluate(view, save, BrowserActionPolicy.inspectScript(x / view.getWidth(), y / view.getWidth()), ticket);
+        evaluate(view, save, BrowserActionPolicy.inspectScript(x / view.getWidth(), y / view.getWidth()), ticket,false);
     }
 
     /** Page-wide: the visible player and the definitions the page published for it. */
     void inspectPage(WebView view, Save save) {
         if (!active(view)) return;
-        evaluate(view, save, BrowserActionPolicy.inspectScript(-1f, -1f), gesture);
+        evaluate(view, save, BrowserActionPolicy.inspectScript(-1f, -1f), gesture,true);
     }
 
-    private void evaluate(WebView view, Save save, String script, long ticket) {
+    private void evaluate(WebView view, Save save, String script, long ticket,boolean manual) {
         String page = view.getUrl();
         if (!active(view) || Policy.https(page) == null || "null".equals(script)) return;
         view.evaluateJavascript("JSON.stringify(" + script + ")", value -> {
             if (!active(view) || ticket != gesture || !Objects.equals(page, view.getUrl()) ||
                 (videoMenu != null && videoMenu.isShowing())) return;
             try {
-                if (value == null || value.length() > 110000 || "null".equals(value)) return;
+                if (value == null || value.length() > 110000 || "null".equals(value)) {
+                    if(manual)toast("无法读取页面视频信息，请刷新页面后重试");
+                    return;
+                }
                 Object decoded = new JSONTokener(value).nextValue();
                 // An explicitly stringified response avoids engine differences in object serialization.
-                if (!(decoded instanceof String) || "null".equals(decoded)) return;
+                if (!(decoded instanceof String) || "null".equals(decoded)) {
+                    if(manual)toast("未识别到播放器，请先播放视频或长按目标视频");
+                    return;
+                }
                 JSONObject result = new JSONObject((String) decoded);
                 if (!result.optBoolean("video")) return;
+                if(result.optBoolean("protectedMedia")){
+                    toast("该播放器使用受保护的媒体，无法离线保存");return;
+                }
                 String pageTitle = BrowserActionPolicy.label(result.optString("title", null));
                 if(result.has("offline")){
                     URI endpoint=AuthorizedFile.sameOrigin(page,result.optString("offline",null));
-                    if(endpoint==null){toast("网站配置的离线授权接口无效");return;}
+                    if(endpoint==null){toast("站点授权接口无效，需使用与页面同源的 HTTPS 地址");return;}
                     videoMenu=new AlertDialog.Builder(activity).setTitle("保存到片库")
                         .setMessage("使用当前网站的登录状态申请离线授权。")
                         .setPositiveButton("继续",(d,i)->{
@@ -151,9 +160,16 @@ final class BrowserActions {
                     sources.put(uri,new Source(uri,mime,title,current));
                 }
                 if (sources.isEmpty()) {
+                    boolean blob=false;
+                    if(candidates!=null)for(int i=0;i<candidates.length();i++){
+                        JSONObject item=candidates.optJSONObject(i);
+                        if(item!=null&&item.optString("url").startsWith("blob:"))blob=true;
+                    }
                     videoMenu = new AlertDialog.Builder(activity)
-                        .setTitle("未找到可保存的视频来源")
-                        .setMessage("支持网页公开提供的 HTTPS MP4、WebM 和无加密 HLS 点播（TS 或 fMP4 分段）。仅暴露 blob 地址、受保护或无法独立访问的来源不能保存。")
+                        .setTitle("未识别到可保存的来源")
+                        .setMessage((blob?"检测到浏览器临时地址（blob），无法直接下载。":
+                            candidates==null||candidates.length()==0?"播放器尚未提供视频地址。":"未识别到支持的 HTTPS MP4、WebM 或 HLS 地址。")
+                            +"\n当前播放器也未检测到站点离线授权接口。请先播放视频，再长按目标播放器。")
                         .setPositiveButton("知道了", null).show();
                     return;
                 }
@@ -172,7 +188,7 @@ final class BrowserActions {
                         if(active(view)&&Objects.equals(page,view.getUrl()))save.confirm(source.url,source.mime,false,pageTitle);
                     });
             } catch (JSONException ignored) {
-                // Unexpected output from an untrusted page cannot create a download.
+                if(manual)toast("页面视频信息解析失败，请刷新后重试");
             }
         });
     }
@@ -359,9 +375,11 @@ final class BrowserActionPolicy {
             + "if(within.length===1)v=within[0];}"
             // Players overlay chrome on the element, so a press on the player area may miss it.
             + "if(!v){const visible=Array.from(document.querySelectorAll('video')).filter(e=>{"
-            + "if(!(e.currentSrc||e.getAttribute('src')))return false;"
+            + "if(!(e.currentSrc||e.getAttribute('src')||e.getAttribute('data-offline-endpoint')!=null||e.querySelectorAll('source[src]').length))return false;"
             + "const r=e.getBoundingClientRect();return r.width>=160&&r.height>=90&&r.bottom>0&&r.top<window.innerHeight;});"
             + "visible.sort((a,b)=>{const p=a.getBoundingClientRect(),q=b.getBoundingClientRect();"
+            + (page?"":"const hit=r=>x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom;"
+                + "if(hit(p)!==hit(q))return hit(p)?-1:1;")
             + "return q.width*q.height-p.width*p.height;});v=visible[0]||null;}"
             + "let mediaLink=false;"
             + "if(anchor)try{mediaLink=/\\.(mp4|webm|m3u8)$/i.test(new URL(anchor.href).pathname)||"
@@ -381,7 +399,7 @@ final class BrowserActionPolicy {
             + "catch(e){}list.sort((a,b)=>parseInt(b.label,10)-parseInt(a.label,10));return list;}"
             + "const declared=definitions();"
             + "if(!v&&!mediaLink&&!hint&&declared.length===0)return null;"
-            + "if(v&&v.mediaKeys)return {video:true,sources:[]};"
+            + "if(v&&v.mediaKeys)return {video:true,protectedMedia:true,sources:[]};"
             + "const offline=v?v.getAttribute('data-offline-endpoint'):null;"
             + "if(offline!==null)return {video:true,offline:String(offline||'').slice(0,8193)};"
             + "const out=[],seen=new Set();"

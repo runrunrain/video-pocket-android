@@ -82,19 +82,20 @@ final class AuthorizedFile {
         connection.setConnectTimeout(IO_TIMEOUT);connection.setReadTimeout(IO_TIMEOUT);
         connection.setRequestProperty("Accept",grant.mime);
         connection.setRequestProperty("Accept-Encoding","identity");
-        if(connection.getResponseCode()!=200)throw new IOException("The file grant was rejected");
+        int status=connection.getResponseCode();
+        if(status!=200)throw new DownloadFailure(DownloadFailure.http(status));
         String type=connection.getContentType();
         if(type==null||!grant.mime.equals(type.split(";",2)[0].trim().toLowerCase(Locale.ROOT)))
-            throw new IOException("Unexpected media type");
+            throw new DownloadFailure("响应类型与站点授权的视频格式不符");
         String encoding=connection.getContentEncoding();
         if(encoding!=null&&!"identity".equalsIgnoreCase(encoding))throw new IOException("Unexpected encoding");
         long declared=connection.getContentLengthLong();
-        if(declared>=0&&declared!=grant.bytes)throw new IOException("Unexpected content length");
+        if(declared>=0&&declared!=grant.bytes)throw new DownloadFailure("文件大小与站点授权信息不符");
 
         try(DataInputStream input=new DataInputStream(connection.getInputStream())){
             byte[] header=new byte[(int)Math.min(grant.bytes,HEADER_LIMIT)];
             readFully(input,header,cancel,started);
-            if(!validHeader(header,grant))throw new IOException("Not a supported media container");
+            if(!validHeader(header,grant))throw new DownloadFailure("文件头与授权的 MP4 或 WebM 格式不匹配");
             output.write(header);
             long done=header.length;
             int last=(int)(done*100.0/grant.bytes);

@@ -23,9 +23,11 @@ Android 10+ 应用，公司网站的安卓客户端之一。核心用途：把�
 | 无加密 HLS 点播，fMP4 分段 | 校验 box 结构后直接拼接 | 单一初始化段，音视频同流 |
 | 站点授权离线接口 | 用网页登录态向同源接口申请短时许可，原生兑换文件 | 站点按 [docs/first-party-offline.md](docs/first-party-offline.md) 接入 |
 
-设置中的「缓存大小」适用于 HLS 和站点授权视频，默认不限单个视频总大小，也可选 512 MiB、1、2、4 或 8 GiB。调整只影响新加入的任务。系统直链下载不受该选项影响。HLS 仍有 1 小时下载时限和 32 MiB 单段上限，转封装时需要额外存储空间。
+设置中的「缓存大小」适用于 HLS 和站点授权视频，默认不限单个视频总大小，也可选 512 MiB、1、2、4 或 8 GiB。调整只影响新加入的任务。系统直链下载不受该选项影响。HLS 仍有下载时限（全速 1 小时；按播放节奏取片的档位为视频时长加 15 分钟）和 32 MiB 单段上限，转封装时需要额外存储空间。
 
-**不支持**：任何加密清单（`#EXT-X-KEY`）、直播或滑动窗口、`#EXT-X-DISCONTINUITY`、字节范围、独立音轨或字幕渲染组、只提供 `blob:` 地址的播放器、受 EME 保护的播放器，以及需要登录、付费、年龄验证或 DRM 的来源。应用不读取 WebView 的 Cookie，HLS 与授权下载不跟随重定向，也不绕过上述限制。
+设置中的「HLS 请求特征」决定清单与分段请求向服务器呈现的形态。默认是「完全伪装」：以安卓 Chrome（hls.js）身份发出完整的浏览器请求头，UA 平台、客户端提示与设备 TLS 栈一致；复用连接，跳转与重试的响应体读尽后归还；同源请求携带完整页面地址作 Referer；清单跳转、首段与缓冲填充之间有随机调度延迟；先填 30 秒缓冲再按播放速度取片；并像浏览器一样为每个请求 URL 携带当前网页会话中匹配的 Cookie。另可选应用标识（`VideoPocket-Android-HLS`，全速，不带 Cookie）、ExoPlayer、Chrome 桌面/安卓与 Safari iOS（含两字节 Range 探测）。各档位都不改变可保存的来源范围，用于验证服务端对客户端流量的识别与防御，各档位的服务端可见特征与检测建议见 [docs/hls-client-profile.md](docs/hls-client-profile.md)。
+
+**不支持**：任何加密清单（`#EXT-X-KEY`）、直播或滑动窗口、`#EXT-X-DISCONTINUITY`、字节范围、独立音轨或字幕渲染组、只提供 `blob:` 地址的播放器、受 EME 保护的播放器，以及需要登录、付费、年龄验证或 DRM 的来源。HLS 逐跳校验 HTTPS 重定向，站点授权下载仍不跟随重定向。只有「完全伪装」档位会读取 WebView 会话中与请求 URL 匹配的 Cookie 并发给对应主机，与浏览器自己的行为相同；其它档位不读取也不发送 Cookie。
 
 ### 片库
 
@@ -50,6 +52,7 @@ Android 10+ 应用，公司网站的安卓客户端之一。核心用途：把�
 | `BrowserActions` / `BrowserActionPolicy` | 长按与页面级发现脚本、来源与书签的信任规则；脚本由 `BrowserActionsTest` 输出后在 Node 里跑夹具 |
 | `ClearHls` | RFC 8216 子集解析器：master 变体与 media 清单，未知标签或属性即拒绝 |
 | `HlsCache` | 原生 HTTPS 下载：清单与分段，Referer、同步校验、预算与时限 |
+| `HlsProfile` | HLS 请求特征档位：请求头集合与顺序、连接复用、TLS 套件顺序、调度延迟、取片节奏、Cookie 携带 |
 | `TsRemux` | TS → MP4 无损封装 |
 | `AuthorizedFile` / `OfflineAuthorization` / `OfflinePageProtocol` | 第一方授权离线的页面握手与文件兑换 |
 | `Policy` | HTTPS 地址、站点范围、广告域名、直链判定 |
@@ -82,3 +85,4 @@ tools/dev-apk.sh     # 用本机调试密钥签名的 QA 包，输出到 build/q
 - 部分站点向播放器公开的 MP4 定义指向返回 JSON 的解析接口而非以 `.mp4` 结尾的文件，当前不列出，这类站点只能走 HLS。
 - 分段封装依赖 Android 10 起平台封装器对 B 帧的支持；个别设备若封装失败会得到 `.ts` 文件。
 - 部分 CDN 按 TLS 指纹拒绝非浏览器客户端的握手，真机验收时需确认目标站可用，详见 [docs/hls-ts-remux.md](docs/hls-ts-remux.md)。
+- 完全伪装档位只模拟请求头、连接复用、调度延迟、节奏与 Cookie；TLS 扩展顺序、HTTP/2 帧参数、br/zstd 解码与页面心跳仍是本应用的形态，服务端跨层比对可以识别，见 [docs/hls-client-profile.md](docs/hls-client-profile.md)。

@@ -52,6 +52,8 @@ public final class MainActivity extends Activity {
     private ScrollView offlineScroll;
     private boolean localFullscreen, prepared, seeking;
     private LinearLayout playerControls;
+    private FrameLayout playbackFrame;
+    private int videoAspect,previousOrientation,fullscreenSession;
     private Button playbackButton, fullscreenButton, rewindButton, fastForwardButton;
     private SeekBar seek;
     private TextView playerTime;
@@ -445,6 +447,26 @@ public final class MainActivity extends Activity {
         return 0;
     }
     private String limitSummary(){return "单个视频 · "+LIMIT_NAMES[limitIndex()];}
+    private static final String PROFILE_KEY="hlsProfile";
+    private LinearLayout profileSettings(){
+        LinearLayout panel=card();
+        add(panel,title("HLS 请求特征",18));
+        HlsProfile.Id current=HlsProfile.parse(prefs.getString(PROFILE_KEY,null)).id;
+        Button select=action(current.label+"  ›",ACCENT,CARD,BORDER,()->{});
+        select.setOnClickListener(v->{
+            HlsProfile.Id[] ids=HlsProfile.Id.values();
+            String[] names=new String[ids.length];
+            for(int i=0;i<ids.length;i++)names[i]=ids[i].label+" · "+ids[i].detail;
+            PocketSheet.choices(this,"HLS 客户端特征","用于验证服务端对客户端的识别，只影响请求形态。按缓冲节奏取片时，缓存耗时接近视频时长。只有「完全伪装」会像浏览器一样携带网页会话的 Cookie。",
+                names,current.ordinal(),i->{
+                    prefs.edit().putString(PROFILE_KEY,ids[i].name()).apply();
+                    select.setText(ids[i].label+"  ›");
+                });
+        });
+        add(panel,select);
+        add(panel,label("只改变清单与分段请求的头、连接和节奏，不改变可保存的来源范围。「完全伪装」会向所请求的主机发送当前网页会话的 Cookie。",13,MUTE));
+        return panel;
+    }
     private LinearLayout sizeSettings(){
         LinearLayout panel=card();
         add(panel,title("缓存大小",18));
@@ -463,6 +485,7 @@ public final class MainActivity extends Activity {
         LinearLayout list=scrollContent();
         add(list,parallelSettings());
         add(list,sizeSettings());
+        add(list,profileSettings());
         LinearLayout tips=card();add(tips,title("播放手势",18));
         add(tips,label("横滑预览进度，松开跳转。左侧上下滑调亮度，右侧上下滑调音量。",14,MUTE));add(list,tips);
         LinearLayout browsing=card();add(browsing,title("浏览",18));
@@ -505,7 +528,16 @@ public final class MainActivity extends Activity {
                 customVideo=v;customCallback=c;
                 for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.GONE);
                 root.addView(v,new LinearLayout.LayoutParams(-1,-1));
-                immersive(true);
+                beginFullscreen();
+                int session=fullscreenSession;
+                String dimensions="(function(){var f=document.fullscreenElement||document.webkitFullscreenElement,"
+                    +"v=f&&(f.tagName==='VIDEO'?f:f.querySelector('video'));"
+                    +"if(!v)v=Array.from(document.querySelectorAll('video')).find(x=>!x.paused&&!x.ended);"
+                    +"return v&&v.videoWidth&&v.videoHeight?Math.sign(v.videoWidth-v.videoHeight):null})()";
+                web.evaluateJavascript(dimensions,result->{
+                    if(customVideo==v&&session==fullscreenSession)
+                        orientVideo("-1".equals(result)?-1:"0".equals(result)?0:1);
+                });
             }
             @Override public void onHideCustomView(){exitFullScreen();}
             @Override public boolean onCreateWindow(WebView w,boolean d,boolean g,Message result){return false;}
@@ -596,6 +628,20 @@ public final class MainActivity extends Activity {
         if(u==null||!Policy.within(u.getHost(),scope))return;
         failedAddress=url;loading=false;failedLoad=true;refreshBrowser();
     }
+    private void beginFullscreen(){
+        fullscreenSession++;
+        previousOrientation=getRequestedOrientation();
+        immersive(true);
+    }
+    private void orientVideo(int aspect){
+        if(aspect!=0)setRequestedOrientation(aspect>0?
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+    }
+    private void endFullscreen(){
+        immersive(false);
+        setRequestedOrientation(previousOrientation);
+    }
     private void immersive(boolean on){
         if(Build.VERSION.SDK_INT>=30){
             WindowInsetsController controller=getWindow().getInsetsController();
@@ -615,7 +661,7 @@ public final class MainActivity extends Activity {
         customVideo=null;detach(v);
         for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.VISIBLE);
         WebChromeClient.CustomViewCallback c=customCallback;customCallback=null;
-        immersive(false);
+        endFullscreen();
         if(c!=null)c.onCustomViewHidden();
     }
 
@@ -655,7 +701,7 @@ public final class MainActivity extends Activity {
                     }
                 },error->{
                     requestingAuthorization=false;
-                    if(finishLocalSave(job)&&!job.get())toast(error);
+                    if(finishLocalSave(job)&&!job.get())downloadError("站点离线授权",error);
                 });
             });
     }
@@ -665,11 +711,15 @@ public final class MainActivity extends Activity {
         transfers.execute(()->{
             File partial=null,output=null;
             boolean saved=false;
+            String failure="";
+            String stage="授权文件下载";
             try{
                 partial=File.createTempFile("site-offline-", ".part",cacheDir);
                 AuthorizedFile.download(grant,partial,job::get,task.progress::set);
+                stage="授权文件校验";
                 validateClearVideo(partial,job);
                 if(task.beginCommit()){
+                    stage="授权文件保存";
                     String suffix="video/webm".equals(grant.mime)?".webm":".mp4";
                     output=new File(dir,"offline-"+UUID.randomUUID()+suffix);
                     if(!partial.renameTo(output))throw new IOException("Move");
@@ -678,67 +728,77 @@ public final class MainActivity extends Activity {
                     if(grant.title!=null&&!grant.title.isEmpty())catalog.renameVideo(key,grant.title);
                     saved=true;
                 }
-            }catch(IOException|RuntimeException ignored){}
+            }catch(IOException|RuntimeException e){failure=stage+" · "+DownloadFailure.describe(e);}
             finally{
                 if(partial!=null&&partial.exists())partial.delete();
                 if(!saved&&output!=null&&output.exists())output.delete();
             }
             final boolean ok=saved;
-            ui.post(()->{if(complete(task))toast(ok?"站点授权视频已保存":job.get()?"已取消保存":"保存失败，可能是授权过期、网络错误或媒体格式不支持");});
+            final String detail=failure;
+            ui.post(()->{if(complete(task))transferResult(task,ok?"站点授权视频已保存":null,detail);});
         });
+    }
+    private void downloadError(String stage,String detail){
+        if(isDestroyed()||isFinishing())return;
+        new AlertDialog.Builder(this).setTitle(stage+"失败").setMessage(detail)
+            .setPositiveButton("知道了",null).show();
+    }
+    private void transferResult(CacheQueue.Task task,String success,String detail){
+        if(success!=null)toast(success);
+        else if(task.cancelled.get())toast("已取消缓存");
+        else Toast.makeText(this,detail,Toast.LENGTH_LONG).show();
     }
     private void offerHls(URI manifest,String pageUrl,String title){
         if(preparation!=null){toast("请等待当前视频解析完成");return;}
-        inspectHls(manifest,pageUrl,title);
+        inspectHls(new HlsCache(pageUrl,HlsProfile.parse(prefs.getString(PROFILE_KEY,null)),
+            uri->(javax.net.ssl.HttpsURLConnection)uri.toURL().openConnection(),
+            (HlsCache.CookieSource)uri->CookieManager.getInstance().getCookie(uri.toString())),manifest,null,title,Collections.emptySet());
     }
-    private void inspectHls(URI manifest,String pageUrl,String title){
-        if(preparation!=null)return;
-        AtomicBoolean job=new AtomicBoolean();preparation=job;
-        toast("正在读取视频清单");if("offline".equals(screen))showOffline();
-        worker.execute(()->{
-            try{
-                String text=HlsCache.playlist(manifest,pageUrl,job::get);
-                List<ClearHls.Variant> variants=ClearHls.variants(manifest,text);
-                ClearHls.Plan direct=variants.isEmpty()?ClearHls.media(manifest,text):null;
-                ui.post(()->{
-                    if(!finishLocalSave(job)||job.get())return;
-                    if(direct!=null){chooseHlsCategory(manifest,direct,"源清晰度",0,pageUrl,title);return;}
-                    if(variants.size()==1){inspectVariant(variants.get(0),pageUrl,title);return;}
-                    String[] labels=new String[variants.size()];
-                    for(int i=0;i<labels.length;i++)labels[i]=variants.get(i).label;
-                    new PocketSheet(this,"选择清晰度","HLS  ·  "+manifest.getHost()).present(labels.length,(row,i)->{
-                        ClearHls.Variant choice=variants.get(i);
-                        row.fill("HLS",labels[i],choice.bandwidth>0?String.format(Locale.ROOT,"%.1f Mbps",choice.bandwidth/1e6):"源站画质",ACCENT);
-                    },i->inspectVariant(variants.get(i),pageUrl,title));
-                });
-            }catch(IOException|RuntimeException ignored){
-                ui.post(()->{if(finishLocalSave(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
-            }
-        });
-    }
-    /** Reads the chosen quality's media playlist so the confirmation can state its length and size. */
-    private void inspectVariant(ClearHls.Variant variant,String pageUrl,String title){
+    private void inspectHls(HlsCache source,URI manifest,ClearHls.Variant selected,String title,Set<URI> ancestors){
         if(preparation!=null){toast("请等待当前视频解析完成");return;}
         AtomicBoolean job=new AtomicBoolean();preparation=job;
+        toast(selected==null?"正在读取视频清单":"正在读取画质清单");
         if("offline".equals(screen))showOffline();
         worker.execute(()->{
             try{
-                ClearHls.Plan plan=ClearHls.media(variant.uri,HlsCache.playlist(variant.uri,pageUrl,job::get));
+                HlsCache.Playlist result=source.playlist(manifest,ancestors,job::get);
                 ui.post(()->{
                     if(!finishLocalSave(job)||job.get())return;
-                    chooseHlsCategory(variant.uri,plan,variant.label,variant.bandwidth,pageUrl,title);
+                    if(result.plan!=null){
+                        chooseHlsCategory(result.url,result.plan,selected==null?"源清晰度":selected.label,
+                            selected==null?0:selected.bandwidth,source,title);
+                        return;
+                    }
+                    Set<URI> path=new HashSet<>(ancestors);
+                    path.add(result.url);
+                    List<ClearHls.Variant> variants=result.variants;
+                    if(variants.size()==1){
+                        ClearHls.Variant next=variants.get(0);
+                        inspectHls(source,next.uri,selected==null?next:selected,title,path);
+                        return;
+                    }
+                    new PocketSheet(this,"选择清晰度","HLS  ·  "+result.url.getHost()).present(variants.size(),(row,i)->{
+                        ClearHls.Variant choice=variants.get(i);
+                        row.fill("HLS",choice.label,choice.bandwidth>0?String.format(Locale.ROOT,"%.1f Mbps",choice.bandwidth/1e6):"源站画质",ACCENT);
+                    },i->{
+                        ClearHls.Variant next=variants.get(i);
+                        inspectHls(source,next.uri,next,title,path);
+                    });
                 });
-            }catch(IOException|RuntimeException ignored){
-                ui.post(()->{if(finishLocalSave(job)&&!job.get())toast("无法缓存：来源不可公开读取，或不是受支持的无加密点播");});
+            }catch(IOException|RuntimeException e){
+                ui.post(()->{
+                    if(finishLocalSave(job)&&!job.get())downloadError(selected==null?"HLS 视频清单读取":"HLS 画质清单读取",
+                        manifest.getHost()+"\n"+DownloadFailure.describe(e));
+                });
             }
         });
     }
-    private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality,long bitrate,String pageUrl,String title){
+    private void chooseHlsCategory(URI uri,ClearHls.Plan plan,String quality,long bitrate,HlsCache source,String title){
         boolean ts=ClearHls.TS.equals(plan.container);
         chooseCategory("缓存 · "+quality,estimate(plan.durationSeconds,bitrate)+(ts?
             "将无损封装为本地 MP4，不重新编码。":
             "保存为本地 MP4，不重新编码。")+"请保持应用运行。\n"+limitSummary(),
-            currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category,pageUrl,title));
+            currentSaveCategory(),"开始缓存",category->cacheHls(uri,plan,quality,category,source,title));
     }
     /** Bitrate × duration is only an estimate; playlists carry no byte sizes. */
     private String estimate(double seconds,long bitrate){
@@ -746,22 +806,23 @@ public final class MainActivity extends Activity {
         String line="时长 "+time((int)(seconds*1000));
         return bitrate>0?line+" · 预估约 "+size((long)(bitrate*seconds/8))+"\n":line+"\n";
     }
-    private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title){
+    private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category,HlsCache source,String title){
         long limit=LIMITS[limitIndex()];
-        submit(TextUtils.isEmpty(title)?uri.getHost():title,"HLS · "+quality,task->downloadHls(uri,plan,quality,category,pageUrl,title,limit,task));
+        submit(TextUtils.isEmpty(title)?uri.getHost():title,"HLS · "+quality,task->downloadHls(uri,plan,quality,category,source,title,limit,task));
     }
-    private void downloadHls(URI uri,ClearHls.Plan plan,String quality,String category,String pageUrl,String title,long limit,CacheQueue.Task task){
+    private void downloadHls(URI uri,ClearHls.Plan plan,String quality,String category,HlsCache source,String title,long limit,CacheQueue.Task task){
         AtomicBoolean job=task.cancelled;
         File dir=getFilesDir(), cacheDir=getCacheDir();
         transfers.execute(()->{
             File temp=null,mp4=null,output=null;
             boolean saved=false;
-            boolean tooLarge=false;
+            String stage="HLS 分段下载",failure="";
             try{
-                ClearHls.Plan chosen=plan!=null?plan:ClearHls.media(uri,HlsCache.playlist(uri,pageUrl,job::get));
+                ClearHls.Plan chosen=plan;
                 temp=File.createTempFile("hls-cache-", ".part",cacheDir);
-                HlsCache.download(chosen,temp,pageUrl,limit,job::get,task.progress::set);
+                source.download(chosen,temp,limit,job::get,task.progress::set);
                 task.progress.set(100);
+                stage="HLS 视频校验";
                 validateClearVideo(temp,job);
                 if(!job.get()){
                     if(ClearHls.TS.equals(chosen.container)){
@@ -775,6 +836,7 @@ public final class MainActivity extends Activity {
                         }
                     }
                     if(!task.beginCommit())throw new IOException("Cancelled");
+                    stage="HLS 文件保存";
                     boolean remuxed=mp4!=null;
                     boolean tsFallback=!remuxed&&ClearHls.TS.equals(chosen.container);
                     output=new File(dir,"hls-"+UUID.randomUUID()+(tsFallback?".ts":".mp4"));
@@ -784,16 +846,15 @@ public final class MainActivity extends Activity {
                     catalog.renameVideo(key,title==null||title.isEmpty()?"网页视频 · "+quality:title);
                     saved=true;
                 }
-            }catch(HlsCache.TooLarge exceeded){tooLarge=true;}
-            catch(IOException|RuntimeException ignored){}
+            }catch(IOException|RuntimeException e){failure=stage+" · "+DownloadFailure.describe(e);}
             finally{
                 if(temp!=null&&temp.exists())temp.delete();
                 if(mp4!=null&&mp4.exists())mp4.delete();
                 if(!saved&&output!=null&&output.exists())output.delete();
             }
             final boolean ok=saved, transport=output!=null&&output.getName().endsWith(".ts");
-            final String failure=tooLarge?"视频超过缓存上限，可在设置中调整缓存大小":"缓存失败：视频格式、网络或存储不符合要求";
-            ui.post(()->{if(complete(task))toast(ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):job.get()?"已取消缓存":failure);});
+            final String detail=failure;
+            ui.post(()->{if(complete(task))transferResult(task,ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):null,detail);});
         });
     }
     private boolean finishLocalSave(AtomicBoolean job){
@@ -1185,7 +1246,11 @@ public final class MainActivity extends Activity {
                     note="已保存 · "+size(done);
                     if(saved!=null)open=()->play(saved,name);
                 }else if(state==DownloadManager.STATUS_FAILED){
-                    note="下载失败";
+                    int reason=c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+                    note="直链下载失败 · "+(reason>=400&&reason<=599?DownloadFailure.http(reason):
+                        reason==DownloadManager.ERROR_INSUFFICIENT_SPACE?"存储空间不足":
+                        reason==DownloadManager.ERROR_TOO_MANY_REDIRECTS?"重定向次数过多":
+                        reason==DownloadManager.ERROR_CANNOT_RESUME?"系统无法续传，请重新下载":"系统错误 "+reason);
                 }else{
                     pending=true;remove="取消下载";
                     note=(state==DownloadManager.STATUS_PAUSED?"等待中":"下载中")+" · "+size(done)+(total>0?" / "+size(total):"");
@@ -1273,6 +1338,8 @@ public final class MainActivity extends Activity {
         startScreen("play",name);
         prepared=false;seeking=false;
         FrameLayout frame=new FrameLayout(this);frame.setBackgroundColor(Color.BLACK);
+        playbackFrame=frame;
+        videoAspect=0;
         player=new VideoView(this);
         frame.addView(player,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
         body.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
@@ -1302,7 +1369,11 @@ public final class MainActivity extends Activity {
                 if(player!=null&&prepared)player.seekTo(b.getProgress());seeking=false;updatePlayback();
             }
         });
-        player.setOnPreparedListener(mp->{prepared=true;updatePlayback();});
+        player.setOnPreparedListener(mp->{
+            videoAspect=mp.getVideoWidth()-mp.getVideoHeight();
+            if(localFullscreen)orientVideo(videoAspect);
+            prepared=true;updatePlayback();
+        });
         player.setOnCompletionListener(mp->updatePlayback());
         player.setOnErrorListener((m,w,x)->{
             prepared=false;updatePlayback();playerTime.setText("无法播放该文件");toast("这个视频文件无法播放");return true;
@@ -1326,7 +1397,10 @@ public final class MainActivity extends Activity {
         frame.addView(hud,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         View pad=new View(this);frame.addView(pad,new FrameLayout.LayoutParams(-1,-1));
         pad.setContentDescription("播放或暂停，横滑调进度，左侧竖滑调亮度，右侧竖滑调音量");
-        pad.setOnClickListener(v->togglePlayback());
+        pad.setOnClickListener(v->{
+            if(localFullscreen)playerControls.setVisibility(playerControls.isShown()?View.GONE:View.VISIBLE);
+            else togglePlayback();
+        });
         pad.setOnTouchListener(new View.OnTouchListener(){
             float x,y,base;
             int mode,start,target,max;
@@ -1431,7 +1505,19 @@ public final class MainActivity extends Activity {
         localFullscreen=on;
         if(chrome!=null)chrome.setVisibility(on?View.GONE:View.VISIBLE);
         if(fullscreenButton!=null)fullscreenButton.setText(on?"退出全屏":"全屏");
-        immersive(on);
+        detach(playerControls);
+        if(on){
+            playbackFrame.addView(playerControls,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
+            playerControls.setBackgroundColor(0xcc10141c);
+            playerControls.setVisibility(View.GONE);
+            beginFullscreen();
+            orientVideo(videoAspect);
+        }else{
+            body.addView(playerControls,new LinearLayout.LayoutParams(-1,-2));
+            playerControls.setBackgroundColor(Color.TRANSPARENT);
+            playerControls.setVisibility(View.VISIBLE);
+            endFullscreen();
+        }
     }
     private String size(long n){return n>=1024*1024?String.format(Locale.ROOT,"%.1f MB",n/1048576.0):String.format(Locale.ROOT,"%.0f KB",n/1024.0);}
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}

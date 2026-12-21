@@ -66,7 +66,8 @@ public final class AuthorizedFileTest {
         eq(false,moved.getInstanceFollowRedirects());
         eq(false,moved.opened);
         Fake denied=new Fake(mp4);denied.status=403;
-        fails(()->save(denied,grant));
+        try{save(denied,grant);throw new AssertionError("403 accepted");}
+        catch(DownloadFailure e){eq(true,DownloadFailure.describe(e).contains("HTTP 403"));}
         Fake range=new Fake(mp4);range.status=206;
         fails(()->save(range,grant));
         Fake wrongLength=new Fake(mp4);wrongLength.declared=100;
