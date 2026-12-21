@@ -11,8 +11,9 @@ import java.util.function.BooleanSupplier;
 
 /**
  * Lossless MPEG-TS to MP4 remux with the platform extractor and muxer: samples are
- * copied, never decoded or re-encoded. Any failure leaves the target deleted so the
- * caller can keep the transport stream instead of a broken MP4.
+ * copied, never decoded or re-encoded. AAC arrives as ADTS access units of several frames, so
+ * it is split into one raw frame per MP4 sample (see {@link Adts}). Any failure leaves the
+ * target deleted so the caller can keep the transport stream instead of a broken MP4.
  */
 final class TsRemux {
     private static final int MIN_BUFFER=4*1024*1024, MAX_BUFFER=64*1024*1024;
@@ -34,7 +35,7 @@ final class TsRemux {
             tracks.requireRemuxPair();
             muxer=new MediaMuxer(target.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             int[] index=new int[count];
-            int capacity=MIN_BUFFER;
+            int aacTrack=-1,capacity=MIN_BUFFER;
             for(int i=0;i<count;i++){
                 index[i]=-1;
                 if(!tracks.forRemux(i))continue;
@@ -44,6 +45,7 @@ final class TsRemux {
                     capacity=Math.max(capacity,format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
                 index[i]=muxer.addTrack(format);
                 extractor.selectTrack(i);
+                if("audio/mp4a-latm".equals(format.getString(MediaFormat.KEY_MIME)))aacTrack=i;
             }
             muxer.start();
             ByteBuffer[] holder={ByteBuffer.allocate(Math.min(capacity,MAX_BUFFER))};
@@ -56,11 +58,24 @@ final class TsRemux {
                 int size=readSample(extractor,holder);
                 int flags=extractor.getSampleFlags();
                 if((flags&MediaExtractor.SAMPLE_FLAG_ENCRYPTED)!=0)throw new IOException("Encrypted sample");
-                info.set(0,size,extractor.getSampleTime(),
-                    (flags&MediaExtractor.SAMPLE_FLAG_SYNC)!=0?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);
-                muxer.writeSampleData(index[track],holder[0],info);
-                if(size>limit-written)throw new IOException("Output size");
-                written+=size;
+                long time=extractor.getSampleTime();
+                int sync=(flags&MediaExtractor.SAMPLE_FLAG_SYNC)!=0?MediaCodec.BUFFER_FLAG_KEY_FRAME:0;
+                if(track!=aacTrack||!holder[0].hasArray()||!Adts.looksLikeAdts(holder[0].array(),0,size)){
+                    info.set(0,size,time,sync);
+                    muxer.writeSampleData(index[track],holder[0],info);
+                    if(size>limit-written)throw new IOException("Output size");
+                    written+=size;
+                }else{
+                    // ADTS frames from a transport stream: one MP4 sample per raw frame, 1024 samples apart.
+                    for(Adts.Frame frame:Adts.frames(holder[0].array(),0,size)){
+                        info.set(frame.offset,frame.size,time,sync);
+                        holder[0].position(0);
+                        muxer.writeSampleData(index[track],holder[0],info);
+                        if(frame.size>limit-written)throw new IOException("Output size");
+                        written+=frame.size;
+                        time+=frame.durationUs();
+                    }
+                }
                 extractor.advance();
             }
             if(written==0)throw new IOException("No samples");

@@ -18,6 +18,8 @@
 
 TS 分段拼接后用 `MediaExtractor` + `MediaMuxer` 无损封装为 MP4，不重新编码；minSdk 29 起平台封装器支持 B 帧。任何一步失败都回退为 `.ts` 文件（播放器按内容识别），并提示「TS 封装」。fMP4 分段直接拼接。
 
+AAC 的处理是单独的：TS 提取器把一个 PES 内的全部 ADTS 帧**连头**合成一个 access unit 交给封装器（AOSP `ESQueue.cpp::dequeueAccessUnitAAC`），而 `MPEG4Writer` 对 AAC 不做任何剥头（AVC 有 Annex-B 转换，AAC 没有）。原样写入会得到 `esds` 声明裸 AAC、样本却是多帧带 ADTS 头的音轨，Android 解码器读成静音。`Adts` 解析每个 access unit 的 ADTS 头，`TsRemux` 按每帧 1024 个采样拆成独立样本并推算时间戳，输出结构与 ffmpeg `-c copy` 的结果一致（同一 720p 样片 1104 帧 vs 1104 帧）。
+
 ## 验证
 
 `tools/dev-check.sh` 跑全部单元与 fixture 测试；`tools/dev-apk.sh` 产出调试签名的 QA 包；真机验收见 `tests/manual-qa.md`。

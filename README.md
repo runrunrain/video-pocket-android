@@ -55,7 +55,7 @@ Android 10+ 应用，公司网站的安卓客户端之一。核心用途：把�
 | `ClearHls` | RFC 8216 子集解析器：master 变体与 media 清单，未知标签或属性即拒绝 |
 | `HlsCache` | 原生 HTTPS 下载：清单与分段，Referer、同步校验、预算与时限 |
 | `HlsProfile` | HLS 请求特征档位：请求头集合与顺序、连接复用、TLS 套件顺序、调度延迟、取片节奏、Cookie 携带 |
-| `TsRemux` | TS → MP4 无损封装 |
+| `TsRemux` / `Adts` | TS → MP4 无损封装；AAC 按 ADTS 头拆成单帧样本 |
 | `AuthorizedFile` / `OfflineAuthorization` / `OfflinePageProtocol` | 第一方授权离线的页面握手与文件兑换 |
 | `Policy` | HTTPS 地址、站点范围、广告域名、直链判定 |
 | `VideoCatalog` / `BrowserHistory` | 片库元数据、浏览历史（`SharedPreferences`） |
