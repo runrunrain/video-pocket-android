@@ -20,7 +20,7 @@ public final class HlsTransportTest {
     private static final String MEDIA="#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXTINF:5,\nseg.ts?q=a%2Bb\n#EXT-X-ENDLIST\n";
     private static void check(boolean ok,String reason){if(!ok)throw new AssertionError(reason);}
 
-    private static final class Reply extends HttpsURLConnection {
+    private static class Reply extends HttpsURLConnection {
         final int code;
         final byte[] body;
         final String location,encoding;
@@ -303,10 +303,49 @@ public final class HlsTransportTest {
         catch(InterruptedIOException expected){}
         System.out.println("HLS playlist, redirects, nested quality, gzip, retry, denial and cancellation passed");
     }
+    private void resume()throws Exception{
+        File folder=Files.createTempDirectory("vp-resume").toFile();
+        File part=new File(folder,"a.part"),marker=new File(folder,"a.cursor"),job=new File(folder,"a.job");
+        try{
+            String page="https://site.example.org/watch";
+            URI first=ROOT.resolve("first.ts"),second=ROOT.resolve("second.ts");
+            byte[] bytes=transport(5);
+            ClearHls.Plan plan=new ClearHls.Plan(null,ClearHls.TS,Arrays.asList(1d,1d),Arrays.asList(first,second));
+            new PendingHls(ROOT,plan,"720p","demo",page,"episode","APP",bytes.length*2).save(job);
+            HlsCache cache=new HlsCache(page,request->new Reply(request.toString(),200,null,bytes,null){
+                @Override public InputStream getInputStream(){
+                    return new ByteArrayInputStream(bytes,0,request.equals(second)?600:bytes.length);
+                }
+            });
+            long[] received={0};
+            try{
+                cache.download(plan,part,bytes.length*2,()->false,n->{},marker,n->received[0]+=n);
+                throw new AssertionError("short response accepted");
+            }catch(EOFException expected){}
+            check(received[0]==bytes.length+600,"actual partial download speed counter");
+            check(part.length()>bytes.length,"incomplete segment written");
+            check(SegmentCursor.load(marker,part,2).count==1,"only first segment committed");
+            PendingHls restored=PendingHls.load(job);
+            HlsCache fresh=new HlsCache(restored.page,url->{
+                check(second.equals(url),"already completed segment was requested");
+                return new Reply(url.toString(),200,null,bytes,null);
+            });
+            fresh.download(restored.plan,part,restored.limit,()->false,n->{},marker,n->received[0]+=n);
+            ByteArrayOutputStream expected=new ByteArrayOutputStream();
+            expected.write(bytes);expected.write(bytes);
+            check(Arrays.equals(expected.toByteArray(),Files.readAllBytes(part.toPath())),"exact output after restart");
+            check(received[0]==bytes.length*2+600,"network counter excludes disk");
+            check(SegmentCursor.load(marker,part,2).count==2,"complete checkpoint");
+            System.out.println("HLS mid-segment interruption, restart and byte accounting passed");
+        }finally{
+            for(File f:folder.listFiles())Files.delete(f.toPath());
+            Files.delete(folder.toPath());
+        }
+    }
     public static void main(String[] args)throws Exception{
         // The JDK drops Origin unless this is set before HttpURLConnection initialises; Android never restricts it.
         System.setProperty("sun.net.http.allowRestrictedHeaders","true");
         HlsTransportTest t=new HlsTransportTest();
-        t.run();t.chrome();t.safari();t.paced();t.full();
+        t.resume();t.run();t.chrome();t.safari();t.paced();t.full();
     }
 }

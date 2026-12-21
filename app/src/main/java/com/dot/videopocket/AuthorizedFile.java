@@ -60,20 +60,36 @@ final class AuthorizedFile {
         return new Grant(url,mime,BrowserActionPolicy.label(rawTitle),bytes);
     }
 
-    static void download(Grant grant,File partial,BooleanSupplier cancel,IntConsumer progress)throws IOException{
+    static void download(Grant grant,File partial,CacheQueue.Task task)throws IOException{
+        BooleanSupplier cancel=()->task.cancelled.get()||task.suspended;
         if(grant==null)throw new IOException("Invalid file grant");
-        // Android WebView stores cookies separately. If a Java-wide cookie handler is ever installed,
-        // fail closed rather than risk sharing a session with this bearer-only file request.
-        if(CookieHandler.getDefault()!=null)throw new IOException("Ambient cookies are not supported");
-        HttpsURLConnection connection=(HttpsURLConnection)grant.url.toURL().openConnection();
-        try(FileOutputStream output=new FileOutputStream(partial)){
-            transfer(connection,grant,output,cancel,progress);
-            output.getFD().sync();
-        }finally{connection.disconnect();}
+        String[] validator={null};
+        for(int attempt=0;;attempt++){
+            Retry.awaitForeground(task);
+            if(task.cancelled.get())throw new InterruptedIOException();
+            if(CookieHandler.getDefault()!=null)throw new IOException("Ambient cookies are not supported");
+            long offset=validator[0]==null?0:partial.length();
+            if(offset>=grant.bytes)offset=0;
+            HttpsURLConnection connection=(HttpsURLConnection)grant.url.toURL().openConnection();
+            try(FileOutputStream output=new FileOutputStream(partial,offset>0)){
+                transfer(connection,grant,output,cancel,task.progress::set,offset,validator,task.rate::add);
+                output.getFD().sync();
+                return;
+            }catch(IOException e){
+                if(task.cancelled.get()||!Retry.transientError(e))throw e;
+                if(attempt>=6&&Retry.badResponse(e))throw e;
+            }finally{connection.disconnect();}
+            if(!task.suspended)Retry.waitFor(task,attempt);
+        }
     }
 
     static void transfer(HttpURLConnection connection,Grant grant,OutputStream output,
                          BooleanSupplier cancel,IntConsumer progress)throws IOException{
+        transfer(connection,grant,output,cancel,progress,0,new String[1],n->{});
+    }
+    static void transfer(HttpURLConnection connection,Grant grant,OutputStream output,
+                         BooleanSupplier cancel,IntConsumer progress,long offset,String[] validator,
+                         java.util.function.LongConsumer received)throws IOException{
         final long started=System.nanoTime();
         check(cancel,started);
         connection.setRequestMethod("GET");
@@ -82,22 +98,40 @@ final class AuthorizedFile {
         connection.setConnectTimeout(IO_TIMEOUT);connection.setReadTimeout(IO_TIMEOUT);
         connection.setRequestProperty("Accept",grant.mime);
         connection.setRequestProperty("Accept-Encoding","identity");
+        if(offset>0){
+            connection.setRequestProperty("Range","bytes="+offset+"-");
+            connection.setRequestProperty("If-Range",validator[0]);
+        }
         int status=connection.getResponseCode();
-        if(status!=200)throw new DownloadFailure(DownloadFailure.http(status));
+        String tag=connection.getHeaderField("ETag");
+        if(status==206&&offset>0){
+            String expected="bytes "+offset+"-"+(grant.bytes-1)+"/"+grant.bytes;
+            if(!expected.equals(connection.getHeaderField("Content-Range"))||
+                (tag!=null&&!tag.equals(validator[0])))throw new DownloadFailure("续传位置或文件版本已变化");
+        }else if(status==200){
+            if(offset>0){
+                ((FileOutputStream)output).getChannel().truncate(0);
+                offset=0;
+            }
+            validator[0]=tag!=null&&tag.startsWith("\"")&&tag.endsWith("\"")?tag:null;
+        }else throw new DownloadFailure(DownloadFailure.http(status));
         String type=connection.getContentType();
         if(type==null||!grant.mime.equals(type.split(";",2)[0].trim().toLowerCase(Locale.ROOT)))
             throw new DownloadFailure("响应类型与站点授权的视频格式不符");
         String encoding=connection.getContentEncoding();
         if(encoding!=null&&!"identity".equalsIgnoreCase(encoding))throw new IOException("Unexpected encoding");
         long declared=connection.getContentLengthLong();
-        if(declared>=0&&declared!=grant.bytes)throw new DownloadFailure("文件大小与站点授权信息不符");
+        if(declared>=0&&declared!=grant.bytes-offset)throw new DownloadFailure("文件大小与站点授权信息不符");
 
-        try(DataInputStream input=new DataInputStream(connection.getInputStream())){
-            byte[] header=new byte[(int)Math.min(grant.bytes,HEADER_LIMIT)];
-            readFully(input,header,cancel,started);
-            if(!validHeader(header,grant))throw new DownloadFailure("文件头与授权的 MP4 或 WebM 格式不匹配");
-            output.write(header);
-            long done=header.length;
+        try(DataInputStream input=new DataInputStream(new MeteredInput(connection.getInputStream(),grant.bytes-offset,received))){
+            long done=offset;
+            if(offset==0){
+                byte[] header=new byte[(int)Math.min(grant.bytes,HEADER_LIMIT)];
+                readFully(input,header,cancel,started);
+                if(!validHeader(header,grant))throw new DownloadFailure("文件头与授权的 MP4 或 WebM 格式不匹配");
+                output.write(header);
+                done=header.length;
+            }
             int last=(int)(done*100.0/grant.bytes);
             progress.accept(Math.min(last,99));
             byte[] block=new byte[32*1024];

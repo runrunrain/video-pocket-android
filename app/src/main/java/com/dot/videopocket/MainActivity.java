@@ -79,7 +79,7 @@ public final class MainActivity extends Activity {
     private String screen="";
     private boolean savingSample;
     private AtomicBoolean preparation;
-    private final ExecutorService transfers=Executors.newFixedThreadPool(CacheQueue.MAX);
+    private Transfers downloads;
     private CacheQueue queue;
     private Button libraryTab;
     private final List<Runnable> meters=new ArrayList<>();
@@ -106,8 +106,9 @@ public final class MainActivity extends Activity {
         historyPrefs=getSharedPreferences("browser_history",MODE_PRIVATE);
         browserHistory=new BrowserHistory(historyPrefs.getString("visits",null));
         dm=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
-        queue=new CacheQueue(prefs.getInt("parallel",CacheQueue.DEFAULT));
-        restoreDownloads();
+        downloads=Transfers.get(this);
+        queue=downloads.queue;
+        downloads.attach(this);
         blockAds=prefs.getBoolean("blockAds",true);
         root=column(); root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((v,insets)->{
@@ -227,6 +228,22 @@ public final class MainActivity extends Activity {
         if("offline".equals(page)){libraryTab=b;updateBadge();}
         weight(dock,b);
     }
+    private static final String EPISODE_SCRIPT=
+        "(function(direction){const labels=[['上一集','上集','previous episode'],['下一集','下集','next episode']];"
+        +"const controls=Array.from(document.querySelectorAll('a,button,[role=button]'));"
+        +"const find=i=>controls.find(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&"
+        +"e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&[e.innerText,e.title,e.getAttribute('aria-label')].some("
+        +"s=>s&&labels[i].includes(s.trim().toLowerCase())));"
+        +"if(direction<0)return !!(find(0)||find(1));"
+        +"const target=find(direction);if(!target)return false;target.click();return true;})";
+    private Button webEpisode(boolean next){
+        return episodeButton(next,true,()->{
+            if(web==null)return;
+            web.evaluateJavascript(EPISODE_SCRIPT+(next?"(1)":"(0)"),result->{
+                if(!"true".equals(result))toast(next?"网页未提供可用的下一集":"网页未提供可用的上一集");
+            });
+        });
+    }
     private void showBrowser(){
         if("browser".equals(screen)&&web!=null&&web.getParent()!=null)return;
         startScreen("browser","浏览");
@@ -252,7 +269,9 @@ public final class MainActivity extends Activity {
         back=browserAction("‹","后退",()->moveHistory(-1));options.addView(back);gap(options,4);
         forward=browserAction("›","前进",()->moveHistory(1));options.addView(forward);gap(options,4);
         reload=browserAction("↻","重新加载",this::reloadPage);options.addView(reload);
-        status=label("",12,MUTE);status.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);status.setPadding(dp(8),0,0,0);
+        options.addView(webEpisode(false));
+        options.addView(webEpisode(true));
+        status=label("",12,MUTE);status.setMaxLines(2);status.setEllipsize(TextUtils.TruncateAt.END);status.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);status.setPadding(dp(8),0,0,0);
         options.addView(status,new LinearLayout.LayoutParams(0,dp(48),1));controls.addView(options);
         webProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);webProgress.setMax(100);
         webProgress.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -351,7 +370,7 @@ public final class MainActivity extends Activity {
     }
     private void updateCounter(){
         if(status!=null && "browser".equals(screen))status.setText(blockAds?
-            "拦截已开 · "+blocked.get()+" 个请求" : "广告拦截已关");
+            "已拦截 "+blocked.get() : "拦截已关");
     }
     private void recordHistory(String url,String pageTitle){
         if(url!=null&&browserHistory.record(url,pageTitle,System.currentTimeMillis(),scope)){
@@ -527,7 +546,17 @@ public final class MainActivity extends Activity {
                 if(!"browser".equals(screen)||customVideo!=null){c.onCustomViewHidden();return;}
                 customVideo=v;customCallback=c;
                 for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.GONE);
-                root.addView(v,new LinearLayout.LayoutParams(-1,-1));
+                FrameLayout stage=new FrameLayout(MainActivity.this);
+                stage.addView(v,new FrameLayout.LayoutParams(-1,-1));
+                root.addView(stage,new LinearLayout.LayoutParams(-1,-1));
+                web.evaluateJavascript(EPISODE_SCRIPT+"(-1)",available->{
+                    if(customVideo!=v||!"true".equals(available))return;
+                    LinearLayout navigation=row();
+                    navigation.setBackground(surface(0xbb10141c,0,12));
+                    navigation.addView(webEpisode(false));
+                    navigation.addView(webEpisode(true));
+                    stage.addView(navigation,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL));
+                });
                 beginFullscreen();
                 int session=fullscreenSession;
                 String dimensions="(function(){var f=document.fullscreenElement||document.webkitFullscreenElement,"
@@ -658,7 +687,9 @@ public final class MainActivity extends Activity {
     private void exitFullScreen(){
         View v=customVideo;
         if(v==null)return;
-        customVideo=null;detach(v);
+        customVideo=null;
+        View stage=(View)v.getParent();
+        detach(v);detach(stage);
         for(int i=0;i<root.getChildCount();i++)root.getChildAt(i).setVisibility(View.VISIBLE);
         WebChromeClient.CustomViewCallback c=customCallback;customCallback=null;
         endFullscreen();
@@ -697,7 +728,7 @@ public final class MainActivity extends Activity {
                         if(grant.bytes>LIMITS[limitIndex()]){
                             toast("视频超过 "+LIMIT_NAMES[limitIndex()]+"，可在设置中调整缓存大小");return;
                         }
-                        submit(grant.title,"站点授权",task->saveAuthorized(grant,category,task));
+                        downloads.authorized(grant,category);
                     }
                 },error->{
                     requestingAuthorization=false;
@@ -705,48 +736,10 @@ public final class MainActivity extends Activity {
                 });
             });
     }
-    private void saveAuthorized(AuthorizedFile.Grant grant,String category,CacheQueue.Task task){
-        AtomicBoolean job=task.cancelled;
-        File dir=getFilesDir(),cacheDir=getCacheDir();
-        transfers.execute(()->{
-            File partial=null,output=null;
-            boolean saved=false;
-            String failure="";
-            String stage="授权文件下载";
-            try{
-                partial=File.createTempFile("site-offline-", ".part",cacheDir);
-                AuthorizedFile.download(grant,partial,job::get,task.progress::set);
-                stage="授权文件校验";
-                validateClearVideo(partial,job);
-                if(task.beginCommit()){
-                    stage="授权文件保存";
-                    String suffix="video/webm".equals(grant.mime)?".webm":".mp4";
-                    output=new File(dir,"offline-"+UUID.randomUUID()+suffix);
-                    if(!partial.renameTo(output))throw new IOException("Move");
-                    String key="hls:"+output.getName();
-                    catalog.move(key,category);
-                    if(grant.title!=null&&!grant.title.isEmpty())catalog.renameVideo(key,grant.title);
-                    saved=true;
-                }
-            }catch(IOException|RuntimeException e){failure=stage+" · "+DownloadFailure.describe(e);}
-            finally{
-                if(partial!=null&&partial.exists())partial.delete();
-                if(!saved&&output!=null&&output.exists())output.delete();
-            }
-            final boolean ok=saved;
-            final String detail=failure;
-            ui.post(()->{if(complete(task))transferResult(task,ok?"站点授权视频已保存":null,detail);});
-        });
-    }
     private void downloadError(String stage,String detail){
         if(isDestroyed()||isFinishing())return;
         new AlertDialog.Builder(this).setTitle(stage+"失败").setMessage(detail)
             .setPositiveButton("知道了",null).show();
-    }
-    private void transferResult(CacheQueue.Task task,String success,String detail){
-        if(success!=null)toast(success);
-        else if(task.cancelled.get())toast("已取消缓存");
-        else Toast.makeText(this,detail,Toast.LENGTH_LONG).show();
     }
     private void offerHls(URI manifest,String pageUrl,String title){
         if(preparation!=null){toast("请等待当前视频解析完成");return;}
@@ -808,87 +801,13 @@ public final class MainActivity extends Activity {
     }
     private void cacheHls(URI uri,ClearHls.Plan plan,String quality,String category,HlsCache source,String title){
         long limit=LIMITS[limitIndex()];
-        submit(TextUtils.isEmpty(title)?uri.getHost():title,"HLS · "+quality,task->downloadHls(uri,plan,quality,category,source,title,limit,task));
-    }
-    private void downloadHls(URI uri,ClearHls.Plan plan,String quality,String category,HlsCache source,String title,long limit,CacheQueue.Task task){
-        AtomicBoolean job=task.cancelled;
-        File dir=getFilesDir(), cacheDir=getCacheDir();
-        transfers.execute(()->{
-            File temp=null,mp4=null,output=null;
-            boolean saved=false;
-            String stage="HLS 分段下载",failure="";
-            try{
-                ClearHls.Plan chosen=plan;
-                temp=File.createTempFile("hls-cache-", ".part",cacheDir);
-                source.download(chosen,temp,limit,job::get,task.progress::set);
-                task.progress.set(100);
-                stage="HLS 视频校验";
-                validateClearVideo(temp,job);
-                if(!job.get()){
-                    if(ClearHls.TS.equals(chosen.container)){
-                        task.progress.set(101);
-                        mp4=File.createTempFile("hls-remux-", ".part",cacheDir);
-                        try{TsRemux.toMp4(temp,mp4,limit,job::get);validateClearVideo(mp4,job);}
-                        catch(IOException|RuntimeException ex){
-                            mp4.delete();mp4=null;
-                            // A cancelled remux is not a remux failure: never keep a stream the user stopped.
-                            if(job.get())throw new IOException("Cancelled");
-                        }
-                    }
-                    if(!task.beginCommit())throw new IOException("Cancelled");
-                    stage="HLS 文件保存";
-                    boolean remuxed=mp4!=null;
-                    boolean tsFallback=!remuxed&&ClearHls.TS.equals(chosen.container);
-                    output=new File(dir,"hls-"+UUID.randomUUID()+(tsFallback?".ts":".mp4"));
-                    if(!(remuxed?mp4:temp).renameTo(output))throw new IOException("Move");
-                    String key="hls:"+output.getName();
-                    catalog.move(key,category);
-                    catalog.renameVideo(key,title==null||title.isEmpty()?"网页视频 · "+quality:title);
-                    saved=true;
-                }
-            }catch(IOException|RuntimeException e){failure=stage+" · "+DownloadFailure.describe(e);}
-            finally{
-                if(temp!=null&&temp.exists())temp.delete();
-                if(mp4!=null&&mp4.exists())mp4.delete();
-                if(!saved&&output!=null&&output.exists())output.delete();
-            }
-            final boolean ok=saved, transport=output!=null&&output.getName().endsWith(".ts");
-            final String detail=failure;
-            ui.post(()->{if(complete(task))transferResult(task,ok?(transport?"已缓存到片库（TS 封装）":"已缓存到片库"):null,detail);});
-        });
+        downloads.hls(uri,plan,quality,category,source,title,limit);
     }
     private boolean finishLocalSave(AtomicBoolean job){
         if(isDestroyed()||isFinishing()||preparation!=job)return false;
         preparation=null;
         if("offline".equals(screen))showOffline();
         return true;
-    }
-    private static void validateClearVideo(File file,AtomicBoolean job)throws IOException{
-        android.media.MediaExtractor media=new android.media.MediaExtractor();
-        try{
-            media.setDataSource(file.getAbsolutePath());
-            if(media.getDrmInitData()!=null)throw new IOException("Protected stream");
-            boolean video=false;
-            for(int i=0;i<media.getTrackCount();i++){
-                android.media.MediaFormat track=media.getTrackFormat(i);
-                String mime=track.getString(android.media.MediaFormat.KEY_MIME);
-                if(Arrays.asList("video/avc","video/hevc","video/x-vnd.on2.vp8","video/x-vnd.on2.vp9","video/av01").contains(mime)){
-                    video=true;media.selectTrack(i);
-                }else if(Arrays.asList("audio/mp4a-latm","audio/opus","audio/vorbis").contains(mime))media.selectTrack(i);
-                // Timed metadata (application/*, e.g. application/id3) and text tracks ride along in
-                // transport streams; they are never saved and must not fail the video.
-                else if(mime==null||mime.startsWith("application/")||mime.startsWith("text/"))continue;
-                else throw new IOException("Unsupported track");
-            }
-            if(!video)throw new IOException("Missing video");
-            boolean sawSample=false;
-            while(media.getSampleTrackIndex()>=0){
-                if(job.get()||(media.getSampleFlags()&android.media.MediaExtractor.SAMPLE_FLAG_ENCRYPTED)!=0)
-                    throw new IOException("Cannot cache");
-                sawSample=true;if(!media.advance())break;
-            }
-            if(!sawSample)throw new IOException("Missing samples");
-        }finally{media.release();}
     }
     private interface CategoryChoice { void choose(String id); }
     private String currentSaveCategory(){
@@ -988,18 +907,7 @@ public final class MainActivity extends Activity {
                 proposeDownload(u,null,null,null);
             }).show();
     }
-    private void submit(String name,String format,java.util.function.Consumer<CacheQueue.Task> start){
-        CacheQueue.Task t=new CacheQueue.Task(TextUtils.isEmpty(name)?"网页视频":name,format,start);
-        queue.submit(t);
-        if(queue.tasks().contains(t))toast(t.waiting()?"已加入等待队列":"已开始下载，可在片库查看");
-        queueChanged();
-    }
-    private boolean complete(CacheQueue.Task task){
-        if(isDestroyed()||isFinishing()||!queue.finish(task))return false;
-        queueChanged();
-        return true;
-    }
-    private void queueChanged(){
+    void queueChanged(){
         updateBadge();
         if("offline".equals(screen))showOffline();
     }
@@ -1013,56 +921,6 @@ public final class MainActivity extends Activity {
     private boolean tracked(long id){
         for(CacheQueue.Task task:queue.tasks())if(task.downloadId==id)return true;
         return false;
-    }
-    private void restoreDownloads(){
-        try(Cursor c=dm.query(new DownloadManager.Query().setFilterByStatus(
-                DownloadManager.STATUS_PENDING|DownloadManager.STATUS_RUNNING|DownloadManager.STATUS_PAUSED))){
-            while(c!=null&&c.moveToNext()){
-                long id=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID));
-                String key="download:"+id;
-                if(prefs.contains(key))queue.restore(catalog.title(key,prefs.getString(key,"直链视频")),id);
-            }
-        }catch(RuntimeException ignored){}
-        if(queue.active()>0)schedulePoll();
-    }
-    private final Runnable poll=this::pollDownloads;
-    private void schedulePoll(){
-        ui.removeCallbacks(poll);
-        ui.postDelayed(poll,1200);
-    }
-    private void pollDownloads(){
-        List<CacheQueue.Task> direct=new ArrayList<>();
-        for(CacheQueue.Task t:queue.tasks())if(t.downloadId>=0)direct.add(t);
-        if(direct.isEmpty())return;
-        long[] ids=new long[direct.size()];
-        for(int i=0;i<ids.length;i++)ids[i]=direct.get(i).downloadId;
-        worker.execute(()->{
-            Map<Long,Integer> states=new HashMap<>();
-            try(Cursor c=dm.query(new DownloadManager.Query().setFilterById(ids))){
-                if(c==null)throw new IllegalStateException();
-                while(c.moveToNext()){
-                    int state=c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
-                    if(state==DownloadManager.STATUS_FAILED||state==DownloadManager.STATUS_SUCCESSFUL)continue;
-                    long done=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-                    long total=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-                    states.put(c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)),
-                        state==DownloadManager.STATUS_PAUSED?-2:total<=0?-1:(int)Math.min(100,done*100/total));
-                }
-            }catch(RuntimeException e){
-                ui.post(()->{if(!isDestroyed())schedulePoll();});return;
-            }
-            ui.post(()->{
-                if(isDestroyed()||isFinishing())return;
-                boolean changed=false;
-                for(CacheQueue.Task t:direct){
-                    Integer value=states.get(t.downloadId);
-                    if(value==null)changed|=queue.finish(t);
-                    else t.progress.set(value);
-                }
-                if(changed)queueChanged();
-                schedulePoll();
-            });
-        });
     }
     private LinearLayout parallelSettings(){
         LinearLayout panel=card(),line=row();
@@ -1081,7 +939,7 @@ public final class MainActivity extends Activity {
                 if(user&&!v.isPressed())applyLimit(n);
             }
             private void applyLimit(int n){
-                queue.setLimit(n);prefs.edit().putInt("parallel",n).apply();updateBadge();
+                queue.setLimit(n);prefs.edit().putInt("parallel",n).apply();downloads.changed();
             }
         });
         panel.addView(slider,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -1121,8 +979,8 @@ public final class MainActivity extends Activity {
                     }
                     catch(RuntimeException ex){toast("无法取消下载");return;}
                     queue.finish(t);
-                }else queue.cancel(t);
-                queueChanged();
+                }else downloads.cancel(t);
+                downloads.changed();
             });
             cancel.setEnabled(!t.cancelled.get());cancel.setContentDescription("取消下载 "+t.name);
             line.addView(cancel);panel.addView(line);
@@ -1136,42 +994,30 @@ public final class MainActivity extends Activity {
             Runnable update=()->{
                 int p=t.progress.get();
                 String state=t.cancelled.get()?"正在取消…":p==-2?"系统暂停":p<0?"下载中":p>100?"正在封装":p==100?"正在校验":p+"%";
-                note.setText(t.format+"  ·  "+state);
+                if(!t.retry.isEmpty()&&!t.cancelled.get())state=t.retry;
+                long speed=t.downloadId>=0?t.rate.speed():t.rate.sample(SystemClock.elapsedRealtime());
+                String rate=speed>=1048576?String.format(Locale.ROOT,"%.2f MB/s",speed/1048576.0):
+                    speed>=1024?String.format(Locale.ROOT,"%.1f KB/s",speed/1024.0):speed+" B/s";
+                note.setText(t.format+"  ·  "+state+(p<100&&!t.cancelled.get()?"  ·  "+rate:""));
                 bar.setIndeterminate(p==-1);
                 bar.setProgress(Math.max(0,Math.min(100,p)),true);
             };
             meters.add(update);update.run();
         }
-        add(panel,label("请保持应用运行，退出后排队任务将清空。",12,MUTE));
+        add(panel,label("支持后台下载。HLS 断网后自动重试，从已完成的分段继续。",12,MUTE));
         add(list,panel);
         if(!meters.isEmpty())ui.postDelayed(tick,500);
     }
     private void enqueue(URI u,String mime,String pageUrl,String category){
         String name=Policy.safeName(u,mime);
-        submit(name,"直链",task->startDirect(task,name,u,pageUrl,category));
+        downloads.direct(name,u,pageUrl,category);
     }
-    private void startDirect(CacheQueue.Task task,String name,URI u,String pageUrl,String category){
-        try{
-            DownloadManager.Request req=new DownloadManager.Request(Uri.parse(u.toString()));
-            String referer=HlsCache.refererOrigin(pageUrl);
-            if(referer!=null)req.addRequestHeader("Referer",referer);
-            req.setTitle(name).setDescription("视频口袋 • 授权视频")
-                .setMimeType(name.endsWith(".webm")?"video/webm":"video/mp4")
-                .setAllowedOverRoaming(false)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalFilesDir(this,Environment.DIRECTORY_MOVIES,UUID.randomUUID()+"-"+name);
-            long id=dm.enqueue(req);
-            task.downloadId=id;
-            catalog.addDownload("download:"+id,name,category);
-            schedulePoll();
-        }catch(RuntimeException ex){queue.finish(task);toast("无法启动下载");}
-    }
-
     private void showOffline(){
         int previous="offline".equals(screen)&&offlineScroll!=null?offlineScroll.getScrollY():0;
         startScreen("offline","片库");
         LinearLayout list=scrollContent();
         renderQueue(list);
+        List<Episode> episodes=new ArrayList<>();
         LinearLayout intro=card();hero(intro);
         add(intro,title("添加到片库",18));
         Button link=action("＋  添加视频直链",BG,ACCENT,0,this::enterDownload);add(intro,link);
@@ -1196,7 +1042,7 @@ public final class MainActivity extends Activity {
                 if(!VideoCatalog.includes(filter,category))continue;
                 any=true;
                 String name=catalog.title(key,"授权测试样片 · "+f.getName().substring(7,f.getName().length()-4));
-                item(list,key,name,size(f.length()),category,categories,()->play(Uri.fromFile(f),name),()->{
+                item(list,key,name,size(f.length()),category,categories,episode(episodes,Uri.fromFile(f),name),()->{
                     if(!f.delete())toast("文件未能删除");
                     else catalog.removeVideo(key);
                     showOffline();
@@ -1211,7 +1057,7 @@ public final class MainActivity extends Activity {
                 if(!VideoCatalog.includes(filter,category))continue;
                 any=true;
                 String name=catalog.title(key,file.getName().startsWith("offline-")?"站点授权视频":"网页视频");
-                item(list,key,name,"已缓存 · "+size(file.length()),category,categories,()->play(Uri.fromFile(file),name),()->{
+                item(list,key,name,"已缓存 · "+size(file.length()),category,categories,episode(episodes,Uri.fromFile(file),name),()->{
                     if(file.delete())catalog.removeVideo(key);else toast("文件未能删除");
                     showOffline();
                 },"删除");
@@ -1244,7 +1090,7 @@ public final class MainActivity extends Activity {
                 if(state==DownloadManager.STATUS_SUCCESSFUL){
                     Uri saved=dm.getUriForDownloadedFile(id);
                     note="已保存 · "+size(done);
-                    if(saved!=null)open=()->play(saved,name);
+                    if(saved!=null)open=episode(episodes,saved,name);
                 }else if(state==DownloadManager.STATUS_FAILED){
                     int reason=c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
                     note="直链下载失败 · "+(reason>=400&&reason<=599?DownloadFailure.http(reason):
@@ -1334,7 +1180,29 @@ public final class MainActivity extends Activity {
             });
         });
     }
-    private void play(Uri uri,String name){
+    private static final class Episode {
+        final Uri uri;
+        final String name;
+        Episode(Uri uri,String name){this.uri=uri;this.name=name;}
+    }
+    private Runnable episode(List<Episode> episodes,Uri uri,String name){
+        int index=episodes.size();
+        episodes.add(new Episode(uri,name));
+        return ()->play(episodes,index);
+    }
+    private Button episodeButton(boolean next,boolean enabled,Runnable run){
+        Button button=action(next?"下一集":"上一集",ACCENT,Color.TRANSPARENT,0,run);
+        button.setEnabled(enabled);
+        button.setAlpha(enabled?1f:0.35f);
+        button.setPadding(dp(5),0,dp(5),0);
+        return button;
+    }
+    private void play(List<Episode> episodes,int index){
+        if(index<0||index>=episodes.size())return;
+        Episode entry=episodes.get(index);
+        Uri uri=entry.uri;
+        String name=entry.name;
+        boolean keepFullscreen=localFullscreen;
         startScreen("play",name);
         prepared=false;seeking=false;
         FrameLayout frame=new FrameLayout(this);frame.setBackgroundColor(Color.BLACK);
@@ -1348,7 +1216,12 @@ public final class MainActivity extends Activity {
         seek.setThumbTintList(ColorStateList.valueOf(ACCENT));seek.setPadding(dp(6),0,dp(6),0);
         playerControls.addView(seek,new LinearLayout.LayoutParams(-1,dp(44)));
         playerTime=label("正在打开…",12,MUTE);playerTime.setTypeface(Typeface.MONOSPACE);
-        playerControls.addView(playerTime);
+        LinearLayout navigation=row();
+        navigation.addView(episodeButton(false,index>0,()->play(episodes,index-1)));
+        playerTime.setGravity(Gravity.CENTER);
+        weight(navigation,playerTime);
+        navigation.addView(episodeButton(true,index+1<episodes.size(),()->play(episodes,index+1)));
+        playerControls.addView(navigation);
         LinearLayout actions=row();
         rewindButton=action("−10 秒",MUTE,Color.TRANSPARENT,0,()->jump(-10000));
         rewindButton.setContentDescription("后退十秒");weight(actions,rewindButton);
@@ -1379,6 +1252,7 @@ public final class MainActivity extends Activity {
             prepared=false;updatePlayback();playerTime.setText("无法播放该文件");toast("这个视频文件无法播放");return true;
         });
         installSwipes(frame);
+        if(keepFullscreen){setLocalFullscreen(true);toast(name);}
         player.setVideoURI(uri);player.start();updatePlayback();ui.post(playbackTick);
     }
     private float originalBrightness;
@@ -1530,11 +1404,11 @@ public final class MainActivity extends Activity {
         super.onBackPressed();
     }
     @Override protected void onPause(){if(web!=null)web.onPause();if(player!=null)player.pause();super.onPause();}
-    @Override protected void onResume(){super.onResume();if(web!=null&&"browser".equals(screen))web.onResume();}
+    @Override protected void onResume(){super.onResume();downloads.foreground();if(web!=null&&"browser".equals(screen))web.onResume();}
     @Override protected void onDestroy(){
         offlineAuthorization.cancel();
         if(preparation!=null)preparation.set(true);
-        queue.close();transfers.shutdownNow();
+        downloads.detach(this);
         if(browserActions!=null)browserActions.destroy();
         if(updater!=null)updater.destroy();
         ui.removeCallbacksAndMessages(null);worker.shutdown();

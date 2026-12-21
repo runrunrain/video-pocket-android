@@ -26,6 +26,7 @@ java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-script | node 
 java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-script | node tests/page-player-fixture.test.js
 java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-page-script | node tests/page-player-fixture.test.js
 java -cp "$test_cp" com.dot.videopocket.BrowserActionsTest --emit-offline-script | node tests/offline-grant.test.js
+node tests/episode-controls.test.js
 node tests/first-party-fixture.test.js
 "$bt/d8" --min-api 29 --lib "$ANDROID_JAR" --output "$work/dex" "$work"/classes/com/dot/videopocket/*.class
 sed -e "1s|<manifest |<manifest package=\"$applicationId\" |" \

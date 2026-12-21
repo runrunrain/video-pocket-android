@@ -5,6 +5,15 @@ import java.util.*;
 final class CacheQueueTest {
     static void check(boolean ok){if(!ok)throw new AssertionError();}
     public static void main(String[] args){
+        CacheQueue.Rate meter=new CacheQueue.Rate();
+        meter.observe(8000,100);
+        meter.observe(10400,1300);
+        if(meter.speed()!=2000)throw new AssertionError("DownloadManager delta");
+        meter.observe(0,1500);
+        if(meter.speed()!=0)throw new AssertionError("counter reset");
+        meter.add(4096);
+        if(meter.sample(2500)!=4096||meter.sample(3500)!=0)throw new AssertionError("payload rate and stall");
+
         CacheQueue q=new CacheQueue(CacheQueue.DEFAULT);
         List<String> started=new ArrayList<>();
         List<CacheQueue.Task> tasks=new ArrayList<>();

@@ -32,8 +32,8 @@ final class HlsCache {
     /** The web session's cookies for one URL, exactly as the browser would attach them. */
     interface CookieSource { String cookie(URI uri)throws IOException; }
     private final Connector connector;
-    private final HlsProfile profile;
-    private final String origin,page;
+    final HlsProfile profile;
+    final String origin,page;
     private final javax.net.ssl.SSLSocketFactory tls;
     private final CookieSource cookies;
     Random random=new Random();
@@ -78,23 +78,34 @@ final class HlsCache {
     }
 
     void download(ClearHls.Plan plan,File output,long limit,BooleanSupplier cancel,IntConsumer progress) throws IOException{
+        download(plan,output,limit,cancel,progress,null,n->{});
+    }
+
+    void download(ClearHls.Plan plan,File output,long limit,BooleanSupplier cancel,IntConsumer progress,
+                  File marker,java.util.function.LongConsumer received)throws IOException{
         // A paced download runs at playback speed, so its deadline follows the media length.
         int budget=profile.pacing==HlsProfile.Pacing.BURST?TOTAL_SECONDS
             :(int)Math.max(TOTAL_SECONDS,Math.ceil(plan.durationSeconds)+900);
         Deadline deadline=new Deadline(cancel,budget);
-        try(FileOutputStream file=new FileOutputStream(output)){
-            Budget bytes=new Budget(limit);
+        deadline.received=received;
+        SegmentCursor cursor=SegmentCursor.load(marker,output,plan.segments.size());
+        if(cursor.bytes>limit)throw new TooLarge();
+        try(FileOutputStream file=new FileOutputStream(output,true)){
+            file.getChannel().truncate(cursor.bytes);
+            file.getChannel().position(cursor.bytes);
+            Budget bytes=new Budget(limit-cursor.bytes);
             boolean probe=profile.probesFirstMedia(),first=true;
             String range=profile.range(false);
-            if(plan.initialization!=null){
+            if(plan.initialization!=null&&cursor.bytes==0){
                 if(first){pause(profile.startupDelayMillis(random),deadline);first=false;}
                 if(probe){probe(plan.initialization,deadline);probe=false;}
                 fetch(plan.initialization,PART_LIMIT,deadline,range,(url,in)->{copyPart(in,file,true,bytes);return null;});
             }
-            int[] packet={0};
-            int n=plan.segments.size(), i=0;
+            int[] packet={cursor.packet};
+            int n=plan.segments.size(), i=cursor.count;
+            if(i>0)progress.accept(i*100/n);
             boolean fmp4=plan.initialization!=null;
-            for(URI segment:plan.segments){
+            for(URI segment:plan.segments.subList(i,n)){
                 deadline.check();
                 if(first)pause(profile.startupDelayMillis(random),deadline);
                 else{
@@ -107,7 +118,12 @@ final class HlsCache {
                     if(fmp4)copyPart(in,file,false,bytes);else copyTs(in,file,bytes,packet);
                     return null;
                 });
-                progress.accept(++i*100/n);
+                i++;
+                if(marker!=null){
+                    file.getFD().sync();
+                    SegmentCursor.save(marker,i,file.getChannel().position(),packet[0]);
+                }
+                progress.accept(i*100/n);
             }
             file.getFD().sync();
         }
@@ -167,7 +183,7 @@ final class HlsCache {
                     throw new DownloadFailure("服务器响应压缩格式不受支持");
                 long length=c.getContentLengthLong();
                 if(length>limit)throw sizeFailure(limit);
-                try(InputStream raw=c.getInputStream()){
+                try(InputStream raw=new MeteredInput(c.getInputStream(),length,deadline.received)){
                     InputStream decoded=raw;
                     if(gzip)decoded=new GZIPInputStream(raw);
                     else if(!plain)decoded=playlist
@@ -335,7 +351,7 @@ final class HlsCache {
             n+=r;
         }
         if(size==0)size=detectPacketSize(head,n);
-        if(n==0)throw new IOException("Empty transport segment");
+        if(n==0)throw new EOFException("Empty transport segment");
         int sync=size==192?4:0;
         for(int pos=sync;pos<n;pos+=size)if(head[pos]!=0x47)throw new IOException("Transport stream sync");
         packet[0]=size;
@@ -348,11 +364,11 @@ final class HlsCache {
             offset=(offset+r)%size;
             budget.use(r);output.write(buffer,0,r);
         }
-        if(offset!=0)throw new IOException("Truncated transport packet");
+        if(offset!=0)throw new EOFException("Truncated transport packet");
     }
 
     private static int detectPacketSize(byte[] head,int n) throws IOException {
-        if(n==0)throw new IOException("Empty transport segment");
+        if(n==0)throw new EOFException("Empty transport segment");
         if(head[0]==0x47){
             if(n>=376&&head[188]==0x47)return 188;
             if(n>=408&&head[204]==0x47)return 204;
@@ -373,6 +389,7 @@ final class HlsCache {
         }
     }
     private static final class Deadline {
+        java.util.function.LongConsumer received=n->{};
         private final long until;
         private final BooleanSupplier cancel;
         Deadline(BooleanSupplier cancel,int seconds){

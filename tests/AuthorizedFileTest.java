@@ -53,6 +53,28 @@ public final class AuthorizedFileTest {
         eq(100,progress.get());
         eq(true,Arrays.equals(mp4,target.toByteArray()));
 
+        Fake tail=new Fake(Arrays.copyOfRange(mp4,8,16));
+        tail.status=206;tail.range="bytes 8-15/16";tail.tag="tag";
+        ByteArrayOutputStream joined=new ByteArrayOutputStream();
+        joined.write(mp4,0,8);
+        AtomicInteger wire=new AtomicInteger();
+        AuthorizedFile.transfer(tail,grant,joined,()->false,progress::set,8,new String[]{"tag"},n->wire.addAndGet((int)n));
+        eq("bytes=8-",tail.getRequestProperty("Range"));
+        eq("tag",tail.getRequestProperty("If-Range"));
+        eq(8,wire.get());
+        eq(true,Arrays.equals(mp4,joined.toByteArray()));
+        tail.range="bytes 7-15/16";
+        fails(()->AuthorizedFile.transfer(tail,grant,joined,()->false,i->{},8,new String[]{"tag"},n->{}));
+        tail.range="bytes 8-15/16";tail.tag="changed";
+        fails(()->AuthorizedFile.transfer(tail,grant,joined,()->false,i->{},8,new String[]{"tag"},n->{}));
+        File file=File.createTempFile("vp-restart",".mp4");
+        try{
+            try(FileOutputStream output=new FileOutputStream(file,true)){
+                output.write(mp4,0,8);
+                AuthorizedFile.transfer(new Fake(mp4),grant,output,()->false,i->{},8,new String[]{"tag"},n->{});
+            }
+            eq(true,Arrays.equals(mp4,java.nio.file.Files.readAllBytes(file.toPath())));
+        }finally{file.delete();}
         response=new Fake(webm);
         response.type="video/webm";
         save(response,grant("video/webm",webm.length));
@@ -114,6 +136,10 @@ public final class AuthorizedFileTest {
         String type="video/mp4",encoding="identity";
         long declared;
         boolean opened;
+        String range,tag;
+        @Override public String getHeaderField(String key){
+            return "Content-Range".equals(key)?range:"ETag".equals(key)?tag:null;
+        }
         Fake(byte[] bytes)throws MalformedURLException{
             super(new URL("https://media.example.com/offline/file"));
             this.bytes=bytes;declared=bytes.length;

@@ -7,8 +7,6 @@ import android.media.MediaMuxer;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -30,21 +28,16 @@ final class TsRemux {
             if(bytes<188||bytes>limit)throw new IOException("Source size");
             extractor.setDataSource(source.getAbsolutePath());
             int count=extractor.getTrackCount();
-            List<Integer> selected=new ArrayList<>();
-            boolean video=false;
-            for(int i=0;i<count;i++){
-                String mime=extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
-                if(mime==null)continue;
-                if(!video&&("video/avc".equals(mime)||"video/hevc".equals(mime))){video=true;selected.add(i);}
-                else if(selected.size()==1&&"audio/mp4a-latm".equals(mime))selected.add(i);
-            }
-            if(!video)throw new IOException("No supported video track");
+            MediaTracks tracks=new MediaTracks(count);
+            for(int i=0;i<count;i++)
+                tracks.register(i,extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME));
+            tracks.requireRemuxPair();
             muxer=new MediaMuxer(target.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             int[] index=new int[count];
             int capacity=MIN_BUFFER;
             for(int i=0;i<count;i++){
                 index[i]=-1;
-                if(!selected.contains(i))continue;
+                if(!tracks.forRemux(i))continue;
                 MediaFormat format=extractor.getTrackFormat(i);
                 if(!format.containsKey("csd-0"))throw new IOException("Codec data is missing");
                 if(format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE))

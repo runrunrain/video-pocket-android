@@ -36,5 +36,6 @@ echo "==> browser fixtures"
 "${runner[@]}" -cp "$classpath" com.dot.videopocket.BrowserActionsTest --emit-page-script | node tests/page-player-fixture.test.js || status=1
 "${runner[@]}" -cp "$classpath" com.dot.videopocket.BrowserActionsTest --emit-offline-script | node tests/offline-grant.test.js || status=1
 echo "==> HTTP fixtures"
+node tests/episode-controls.test.js || status=1
 node tests/first-party-fixture.test.js || status=1
 exit $status

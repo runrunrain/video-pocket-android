@@ -8,10 +8,33 @@ import java.util.function.Consumer;
 /** UI-thread scheduler. Workers report progress and claim the final file move. */
 final class CacheQueue {
     static final int DEFAULT=5, MAX=10;
+    // Sample cumulative payload bytes against a monotonic clock, independent of UI redraws.
+    static final class Rate {
+        private long bytes,baseline,stamp=-1,speed;
+        synchronized void add(long n){bytes+=n;}
+        synchronized void observe(long total,long now){
+            bytes=total;
+            sample(now);
+        }
+        synchronized long sample(long now){
+            if(stamp<0||bytes<baseline){
+                stamp=now;baseline=bytes;speed=0;
+            }else if(now-stamp>=1000){
+                speed=(bytes-baseline)*1000/(now-stamp);
+                baseline=bytes;stamp=now;
+            }
+            return speed;
+        }
+        synchronized long speed(){return speed;}
+    }
     static final class Task {
         final String name, format;
         final AtomicBoolean cancelled=new AtomicBoolean();
         final AtomicInteger progress=new AtomicInteger();
+        final Rate rate=new Rate();
+        volatile boolean suspended;
+        volatile String retry="";
+        String checkpoint;
         long downloadId=-1;
         private Consumer<Task> start;
         private boolean committing;
